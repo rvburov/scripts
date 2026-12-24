@@ -52,6 +52,10 @@ CHECK:
     себе не означает конфликт или необходимость что-либо отправлять.
     При расхождении историй git merge-tree проверяет текстовые конфликты
     без изменения рабочего дерева. Чистый merge не доказывает корректность кода.
+  - Незакоммиченные правки видны в итоговой сводке даже при совпадении коммитов.
+    В sync состояние рабочих файлов перечитывается при открытии отчёта и
+    возвращении в главное меню, без обращения к GitHub. После внешнего коммита
+    или переключения ветки сравнение помечается устаревшим до пункта 8.
   - Теги сравнивает, но автоматически не синхронизирует.
 
 SYNC
@@ -61,7 +65,9 @@ SYNC
   поиска, / для сброса. Для подтверждения введите «да», для отмены — Enter.
 
   1. Обновление с GitHub. Сначала просмотрите план. Выберите все проекты
-     из плана или их номера и подтвердите один раз. Обновляются только чистые
+     из плана или укажите номера и диапазоны, например 1-5 или 4-7,9.
+     Пробелы и запятые разделяют номера, повторы учитываются один раз.
+     Затем подтвердите выбранный план один раз. Обновляются только чистые
      текущие ветки, которые можно продвинуть вперёд (fast-forward). Изменения
      файлов из входящих коммитов, включая удаления, применяются локально.
      Никаких отправок, клонирования, удаления веток или выбора версии конфликта.
@@ -81,6 +87,7 @@ SYNC
      пустой приватный репозиторий rvburov. В обычной папке можно включить Git.
      Ни одно из этих действий не публикует файлы и не делает первый коммит.
      Пропуск действует один раз. Исключить проект можно до отмены в пункте 7.
+     В конце списка есть действие для скачивания нескольких репозиториев.
   5. Подробный отчёт по уже выполненной проверке.
   6. Расхождения и конфликты. Слияния готовятся в отдельной рабочей копии
      в Git-каталоге проекта (github-sync-worktrees). Для каждого конфликтного
@@ -94,6 +101,11 @@ SYNC
      в том числе при указании --root. Скрытые ветки остаются в отчёте.
   8. Полная повторная проверка. После изменения веток обновляется информация
      по этому проекту, после изменения состава проектов или настроек — по всем.
+  9. Скачать несколько проектов с GitHub. В отдельном плане выберите номера
+     и диапазоны, например 1-5 или 4-7,9, затем подтвердите выбранные папки
+     один раз. Занятые пути, исключённые проекты и режим «только проверка»
+     пропускаются. Ошибка одного скачивания не отменяет остальные. Частично
+     созданные папки автоматически не удаляются. После пакета идёт проверка.
 
   Перед изменением существующей ветки сохраняется локальный резервный ref.
   Список копий     git for-each-ref refs/github-sync-backups/
@@ -208,7 +220,7 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
                 "GIT_LFS_SKIP_SMUDGE": "1", "GIT_LFS_SKIP_PUSH": "1"})
-    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=15")
+    env["SSH_ASKPASS_REQUIRE"] = "never"  # Let Git choose SSH; disable OpenSSH askpass.
     # Для локального анализа запрещаем даже неявные загрузки из promisor remote.
     # Это работает и в Git без поддержки GIT_NO_LAZY_FETCH.
     if path is not None and args[0] in {
@@ -219,7 +231,7 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
         env["GIT_ALLOW_PROTOCOL"] = ""
     argv = (["git", "-C", str(path), "-c", "submodule.recurse=false"] + args) if path is not None else args
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=TIMEOUT)
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=TIMEOUT, stdin=subprocess.DEVNULL, start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
         raise SyncError(f"Таймаут {TIMEOUT} с: {args[0]}; проверьте состояние перед повтором") from exc
     except OSError as exc:
@@ -933,6 +945,7 @@ LABELS = {
     "upstream-missing": "привязанная ветка не найдена на GitHub",
     "other-upstream": "привязана к другому источнику, сравнение пропущено",
     "unknown": "сравнение с GitHub не выполнено",
+    "stale": "сравнение коммитов устарело; нужна полная повторная проверка",
 }
 
 BRANCH_STYLES = {
@@ -1061,6 +1074,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     ordered = sorted(rows, key=lambda row: ((row.identity or Path(row.path).name).casefold(), row.path))
     active = [(row, b) for row in ordered for b in row.branches if b.local and b.name == row.current]
     section("ИТОГ ПО ТЕКУЩИМ ВЕТКАМ")
+    say("  Незакоммиченные правки файлов показаны отдельно от совпадения коммитов.", "muted")
     if catalog is None:
         say(f"  Локальных копий вне archive — {len(rows)}")
         say("  ! Данных GitHub нет. Отставание и конфликты с сервером не проверены.", "error")
@@ -1073,20 +1087,30 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
             say(f"  Пропущено по совпадению имени с папкой в archive — {skipped}", "muted")
         if hidden:
             say(f"  Пропущено по настройкам и внешним путям — {len(hidden)}", "muted")
-        compared = [b for _, b in active if b.remote]
+        compared = [b for _, b in active if b.remote and b.state != "stale"]
         equal = sum(b.state == "equal" for b in compared)
         if compared:
             say(f"  Сравнено с GitHub — {len(compared)}. Совпадений по последнему коммиту — {equal}.",
                 "ok" if equal == len(compared) else "")
         else:
             say("  Нет сопоставленных пар текущих веток.", "warning")
-        changes = [(Path(r.path).name + " / " + b.name, b) for r, b in active if b.state != "equal"]
-        indent = min(max((len(label) for label, _ in changes), default=0),
+        changes = [(Path(r.path).name + " / " + b.name, r, b) for r, b in active
+                   if b.state != "equal" or r.dirty or r.dirty is None]
+        indent = min(max((len(label) for label, _, _ in changes), default=0),
                      max(0, shutil.get_terminal_size().columns - 48))
         if changes:
             say()
-        for label, branch in changes:
-            show_status(branch.state, branch_summary(branch), f"  {label:<{indent}}  ")
+        for label, row, branch in changes:
+            message = branch_summary(branch)
+            if row.dirty:
+                message += f"   •   незакоммиченные изменения — {len(row.dirty)}"
+            elif row.dirty is None:
+                message += "   •   рабочие файлы не проверены"
+            prefix = f"  {label:<{indent}}  "
+            if row.dirty and branch.state == "equal":
+                say("• " + message, "local", prefix=prefix)
+            else:
+                show_status(branch.state, message, prefix)
         if len(active) < len(rows):
             say(f"  • Вне итога по текущим веткам — {len(rows) - len(active)}. Подробности ниже.", "warning")
     dirty = [Path(row.path).name for row in ordered if row.dirty]
@@ -1156,6 +1180,32 @@ def prompt(message: str) -> str:
 def confirm(question: str) -> bool:
     say("\n" + question, "question")
     return prompt("Введите «да» для выполнения, Enter — отмена").casefold() in {"да", "yes"}
+
+
+def parse_project_numbers(value: str, total: int) -> list[int]:
+    """Номера из полного плана, включая диапазоны, без повторов и по порядку."""
+    text = value.strip()
+    if not text or text == "0":
+        return []
+    text = re.sub(r"\s*[-–—]\s*", "-", text)
+    parts = text.replace(",", " ").split()
+    if not parts:
+        raise SyncError("Не указаны номера проектов. Ничего не выбрано.")
+    selected: set[int] = set()
+    for part in parts:
+        match = re.fullmatch(r"([0-9]+)(?:-([0-9]+))?", part)
+        if match is None:
+            raise SyncError("Неверный формат выбора. Укажите, например, 1-5 или 4-7,9.")
+        try:
+            first = int(match.group(1))
+            last = int(match.group(2) or match.group(1))
+        except ValueError as exc:
+            raise SyncError("Номер проекта слишком большой. Ничего не выбрано.") from exc
+        if not 1 <= first <= last <= total:
+            raise SyncError(f"Нужны номера от 1 до {total} и диапазоны по возрастанию. "
+                            "Ничего не выбрано.")
+        selected.update(range(first, last + 1))
+    return sorted(selected)
 
 
 def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад") -> str:
@@ -1278,14 +1328,14 @@ def apply_local(row: Repo, branch: Branch, target: str) -> None:
     say(f"  ✓ Локальная ветка {branch.name} обновлена до {target[:12]}", "ok")
 
 
-def verify_repository(identity: str, meta: dict) -> dict:
+def verify_repository(identity: str, meta: dict, *, allow_archived: bool = False) -> dict:
     """Проверяем повторно после выбора, включая смену владельца или видимости."""
     if not scoped_id(identity):
         raise SyncError(f"Допустимы только репозитории {OWNER}.")
     fresh = api(f"repos/{identity}")
     if (not isinstance(fresh, dict) or str(fresh.get("full_name", "")).lower() != identity
             or any(fresh.get(key) != meta[key] for key in ("id", "private") if key in meta)
-            or fresh.get("disabled") or fresh.get("archived")):
+            or fresh.get("disabled") or (fresh.get("archived") and not allow_archived)):
         raise SyncError("Репозиторий изменился или недоступен. Действие отменено, повторите проверку.")
     return fresh
 
@@ -1813,13 +1863,18 @@ def init_project(path: Path) -> bool:
     return True
 
 
-def clone_missing(identity: str, meta: dict, root: Path) -> bool:
+def clone_destination(identity: str, meta: dict, root: Path) -> Path:
     if not scoped_id(identity):
         raise SyncError("Клонирование разрешено только для rvburov")
     name = meta.get("name", identity.split("/")[1])
-    if f"{OWNER}/{name}".lower() != identity or name in {".", "..", ".git"} or "/" in name:
+    if (not isinstance(name, str) or f"{OWNER}/{name}".lower() != identity
+            or name.casefold() in {".", "..", ".git"} or "/" in name):
         raise SyncError("Некорректное имя каталога для clone")
-    destination = root / name
+    return root / name
+
+
+def clone_missing(identity: str, meta: dict, root: Path, *, confirmed: bool = False) -> bool:
+    destination = clone_destination(identity, meta, root)
     if in_archive(destination):
         say(f"  • Пропуск clone {identity} — каталог archive зарезервирован", "warning")
         return False
@@ -1828,14 +1883,19 @@ def clone_missing(identity: str, meta: dict, root: Path) -> bool:
         return False
     # URL конструируем сами, не принимаем чужой clone_url из ответа API.
     url = github_url(identity)
-    if not confirm(f"Клонировать {identity} в {destination}? Все серверные ветки будут доступны как remote-tracking."):
+    if not confirmed and not confirm(f"Клонировать {identity} в {destination}? Все серверные ветки будут доступны как remote-tracking."):
         return False
     if os.path.lexists(destination):
-        raise SyncError("Путь для clone занят после подтверждения")
+        say(f"  • Пропуск clone {identity} — путь уже занят — {destination}", "warning")
+        return False
+    verify_repository(identity, meta, allow_archived=True)
     # insteadOf из global config может перенаправить даже известный URL.
     resolved = command(["git", "ls-remote", "--get-url", url]).stdout.strip()
     if github_id(resolved) != identity:
         raise SyncError("Git URL rewrite перенаправляет clone; действие запрещено")
+    if os.path.lexists(destination):
+        say(f"  • Пропуск clone {identity} — путь уже занят — {destination}", "warning")
+        return False
     command(["git", "-c", "http.followRedirects=false", "clone", "--no-recurse-submodules", "--", url, str(destination)])
     say(f"  ✓ Клонирован {identity} в {destination}", "ok")
     return True
@@ -1927,7 +1987,56 @@ class Session:
         visible = {k: v for k, v in (self.catalog or {}).items() if k not in self.suppressed}
         self.missing = github_only(self.rows, visible, archived, self.notices)
 
+    def refresh_working_files(self) -> None:
+        """Обновляем локальные файлы; сетевой снимок коммитов не пересчитывается."""
+        file_errors = ("Не удалось проверить рабочие файлы.", "Не удалось обновить рабочие файлы.")
+        head_error = "Не удалось обновить состояние локальной ветки."
+        stale = ("Локальная ветка или её коммиты изменились после проверки. "
+                 "Выберите пункт 8 для полной повторной проверки.")
+        for row in self.rows:
+            if not (row.identity or row.unlinked):
+                continue
+            path = Path(row.path)
+            try:
+                dirty = status_files(path)
+            except (SyncError, OSError) as exc:
+                row.dirty = None
+                row.errors = [error for error in row.errors if not error.startswith(file_errors)]
+                row.errors.append(f"Не удалось обновить рабочие файлы. {exc}")
+                continue
+            row.dirty = dirty
+            row.errors = [error for error in row.errors if not error.startswith(file_errors)]
+            if row.current is None:
+                continue
+            try:
+                current = current_branch(path)
+                head = command(["rev-parse", "--verify", "HEAD"], path, (0, 128)).stdout.strip()
+            except (SyncError, OSError) as exc:
+                row.errors = [error for error in row.errors if not error.startswith(head_error)]
+                row.errors.append(f"{head_error} {exc}")
+                continue
+            row.errors = [error for error in row.errors if not error.startswith(head_error)]
+            previous = active_branch(row)
+            expected_head = previous.local if previous else ""
+            if current != row.current or (row.current and head != expected_head):
+                row.fetched = False
+                row.comparison = "stale"
+                if stale not in row.blockers:
+                    row.blockers.append(stale)
+                for branch in row.branches:
+                    branch.state = "stale"
+                    branch.ahead = branch.behind = None
+                    branch.conflict_files = []
+                row.current = current
+                if current:
+                    active = next((branch for branch in row.branches if branch.name == current), None)
+                    if active is None:
+                        row.branches.append(Branch(current, local=head, state="stale"))
+                    else:
+                        active.local = head
+
     def show(self) -> None:
+        self.refresh_working_files()
         show_report(self.rows, self.catalog, self.plain, self.notices, self.missing, self.suppressed)
 
     def reasons(self, row: Repo) -> list[str]:
@@ -1983,7 +2092,7 @@ class Session:
             say(f"     {row.path}    {branch.local[:10]} → {branch.remote[:10]}", "muted")
         say("  Только получение коммитов. Без публикации, слияний разошедшихся веток и удаления веток.")
         while True:
-            action = menu("Обновление", [("all", "Выбрать все из плана"), ("some", "Указать номера проектов"),
+            action = menu("Обновление", [("all", "Выбрать все из плана"), ("some", "Указать номера или диапазоны проектов"),
                                           ("view", "Посмотреть изменения одного проекта")])
             if not action:
                 return
@@ -1994,13 +2103,16 @@ class Session:
                     preview(Path(row.path), b.local, b.remote)
                 continue
             if action == "some":
-                numbers = prompt("Номера из плана через пробел или запятую, Enter — назад").replace(",", " ").split()
-                if not numbers or numbers == ["0"]:
+                answer = prompt("Номера из плана, например 1-5 или 4-7,9. Enter — назад")
+                try:
+                    numbers = parse_project_numbers(answer, len(items))
+                except SyncError as exc:
+                    say("  " + str(exc), "warning")
                     continue
-                if not set(numbers) <= {str(i) for i in range(1, len(items) + 1)}:
-                    say("  Неверный номер. Ничего не выбрано.", "warning")
+                if not numbers:
                     continue
-                items = [pair for i, pair in enumerate(items, 1) if str(i) in numbers]
+                chosen = set(numbers)
+                items = [pair for i, pair in enumerate(items, 1) if i in chosen]
             break
         show_names("  Обновить локально", [f"{r.identity}/{b.name}" for r, b in items], "incoming")
         if not confirm(f"Применить fast-forward к выбранным веткам ({len(items)})?"):
@@ -2017,6 +2129,78 @@ class Session:
             self.change("fast-forward " + b.name, row.identity, fast_forward, row)
         done = sum(x["result"] == "done" for x in self.results[-len(items):])
         say(f"  Обновлено {done} из {len(items)}.", "ok" if done == len(items) else "warning")
+
+    def clone_candidates(self) -> list[tuple[str, dict, Path]]:
+        """Только доступные репозитории без пары и со свободным назначением."""
+        catalog = self.catalog or {}
+        known = {row.identity for row in self.rows if row.identity}
+        result = []
+        for identity in sorted(self.missing):
+            meta = catalog.get(identity)
+            if (not scoped_id(identity) or not meta or self.missing[identity] is None
+                    or identity in known or identity in self.settings.excluded
+                    or identity in self.settings.readonly or identity in self.suppressed
+                    or meta.get("disabled")):
+                continue
+            try:
+                destination = clone_destination(identity, meta, self.root)
+            except SyncError:
+                continue
+            if not in_archive(destination) and not os.path.lexists(destination):
+                result.append((identity, meta, destination))
+        return result
+
+    def clone_many(self) -> None:
+        plan = self.clone_candidates()
+        if not plan:
+            say("  Нет репозиториев GitHub, которые можно скачать в свободные папки.", "muted")
+            return
+        section("ПЛАН КЛОНИРОВАНИЯ")
+        say("  Существующие файлы и папки пропускаются.", "muted")
+        for number, (identity, _, destination) in enumerate(plan, 1):
+            say(f"  {number}. {identity} → {destination}")
+        while True:
+            action = menu("Скачивание", [("all", "Скачать все из плана"),
+                                         ("some", "Указать номера или диапазоны проектов")])
+            if not action:
+                return
+            if action == "all":
+                selected = plan
+                break
+            try:
+                numbers = parse_project_numbers(
+                    prompt("Номера из плана клонирования, например 1-5 или 4-7,9. Enter — назад"),
+                    len(plan))
+            except SyncError as exc:
+                say("  " + str(exc), "warning")
+                continue
+            if numbers:
+                selected = [plan[number - 1] for number in numbers]
+                break
+        section("ВЫБРАННЫЕ ПРОЕКТЫ ДЛЯ СКАЧИВАНИЯ")
+        for identity, _, destination in selected:
+            say(f"  {identity} → {destination}")
+        if not confirm(f"Скачать выбранные репозитории ({len(selected)}) в {self.root}?"):
+            return
+        records = []
+        for identity, meta, destination in selected:
+            record = {"action": "clone", "repo": identity, "path": str(destination),
+                      "result": "interrupted"}
+            records.append(record)
+            self.results.append(record)
+            try:
+                if (self.catalog is None or identity in self.settings.excluded
+                        or identity in self.settings.readonly or identity in self.suppressed):
+                    raise SyncError("Настройки запрещают скачивание этого проекта.")
+                done = clone_missing(identity, meta, self.root, confirmed=True)
+                record["result"] = "done" if done else "skipped"
+            except (SyncError, OSError) as exc:
+                record.update(result="error", error=clean_text(str(exc)))
+                say(f"  ! {identity} — {exc}", "error")
+        counts = Counter(record["result"] for record in records)
+        say(f"  Скачано — {counts['done']}, пропущено — {counts['skipped']}, "
+            f"ошибок — {counts['error']}.", "warning" if counts['error'] else "ok")
+        self.scan()
 
     def exclude(self, key: str) -> None:
         if confirm(f"Исключить {key} из будущих проверок и синхронизации? Вернуть можно в настройках."):
@@ -2051,10 +2235,15 @@ class Session:
         choices = [(("github", k), f"На GitHub   {k}") for k in self.missing]
         choices += [(("local", r.path), f"Без remote   {r.path}") for r in self.rows if r.unlinked]
         choices += [(("plain", p), f"Без Git   {p}") for p in self.plain if not Path(p).name.startswith(".")]
+        if self.clone_candidates():
+            choices.append((("clone-many", ""), "Скачать несколько репозиториев GitHub"))
         item = pick("Проекты без пары", choices)
         if not item:
             return
         kind, key = item
+        if kind == "clone-many":
+            self.clone_many()
+            return
         attachable = sorted(set(self.missing) - self.settings.readonly)
         if kind == "github":
             heads = self.missing[key]
@@ -2337,6 +2526,7 @@ class Session:
 
     def run(self) -> None:
         while self.catalog is not None:
+            self.refresh_working_files()
             conflicts = self.conflicts()
             orphan_count = len(self.missing) + sum(r.unlinked for r in self.rows)
             orphan_count += sum(not Path(p).name.startswith(".") for p in self.plain)
@@ -2355,6 +2545,7 @@ class Session:
                 ("conflicts", f"Расхождения и конфликты ({len(conflicts)})"),
                 ("settings", "Настройки и исключения"),
                 ("refresh", "Повторить проверку"),
+                ("clone", "Скачать несколько проектов с GitHub"),
             ], "Выйти")
             if not choice:
                 return
@@ -2382,6 +2573,8 @@ class Session:
                     self.preferences()
                 elif choice == "refresh":
                     self.scan()
+                elif choice == "clone":
+                    self.clone_many()
             except (SyncError, OSError) as exc:
                 say(f"  ! {exc}", "error")
                 self.results.append({"action": choice, "result": "error", "error": clean_text(str(exc))})
@@ -2480,3 +2673,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+

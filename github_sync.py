@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
 """
-Проверка и осторожная синхронизация проектов ТОЛЬКО GitHub-пользователя rvburov.
+Проверка и осторожная синхронизация проектов одного выбранного GitHub-владельца.
 
 ДВЕ КОМАНДЫ (из папки Projects):
     python3 github_sync.py check
     python3 github_sync.py sync
+
+Владелец определяется по Git remote найденных проектов, независимо от имени
+скрипта и названий папок. Если владельцев несколько или remote пока нет,
+добавьте --owner ИМЯ. Явный выбор всегда имеет приоритет, например:
+    python3 github_sync.py check --owner romanburov05
+    python3 github_sync.py sync --owner rvburov
+Один запуск работает только с одним владельцем. Аккаунт gh не переключается
+автоматически. SSH-псевдонимы проверяются через ssh -G без подключения к серверу.
 
 В терминале цвет включается автоматически. Значки рядом с ветками:
     ✓ зелёный   — коммиты совпадают
@@ -17,7 +25,7 @@
 вывода в файл и в JSON управляющие коды оформления не добавляются.
 
 Требования: Python 3.10+, Git 2.38+, GitHub CLI (gh); войдите через
-`gh auth login --hostname github.com` именно как rvburov. Для Git по SSH должен
+`gh auth login --hostname github.com` как выбранный владелец. Для Git по SSH должен
 работать ваш SSH-ключ; для HTTPS можно настроить `gh auth setup-git`.
 Скрипт не устанавливает программы и не меняет настройки авторизации.
 
@@ -31,15 +39,15 @@ CHECK:
     Переименованные архивные копии и проекты внутри групп в archive по этому
     списку распознать нельзя. Если в архиве есть копия с другим именем,
     пропустите предложение clone. Статус Archived на GitHub учитывается отдельно.
-  - Получает ВСЕ доступные gh репозитории rvburov, включая private и archived,
+  - Получает ВСЕ доступные gh репозитории выбранного владельца, включая private и archived,
     с пагинацией. Недоступный private репозиторий нельзя отличить от удаленного.
-  - Сопоставляет по rvburov/имя из remote URL, а не по названию папки.
+  - Сопоставляет по владелец/имя из remote URL, а не по названию папки.
     Другие владельцы, другие Git-серверы и неоднозначные remotes исключаются.
     Для локальных проектов без remote показывает ветки и незакоммиченные файлы.
     Для проектов только на GitHub получает список веток без клонирования.
     Если GitHub недоступен, выводит локальный отчет и отключает синхронизацию.
   - Для частичных копий и копий с короткой историей сверяет ветки и теги через
-    GitHub API. Если GitHub подтвердил новое имя по ID в аккаунте rvburov,
+    GitHub API. Если GitHub подтвердил новое имя по ID у выбранного владельца,
     показывает его вместо повторного предложения clone. Адрес в Git не меняет.
     Для таких проектов доступна только проверка. Если обе стороны изменились,
     а данных для пробного слияния нет, сообщает об этом отдельно.
@@ -84,7 +92,7 @@ SYNC
   4. Проекты без пары. Для репозитория GitHub можно указать существующую
      папку с подходящим remote (сначала только проверка) или подтвердить clone
      в свободную папку. Для проекта без remote можно добавить origin или создать
-     пустой приватный репозиторий rvburov. В обычной папке можно включить Git.
+     пустой приватный репозиторий выбранного владельца. В обычной папке можно включить Git.
      Ни одно из этих действий не публикует файлы и не делает первый коммит.
      Пропуск действует один раз. Исключить проект можно до отмены в пункте 7.
      В конце списка есть действие для скачивания нескольких репозиториев.
@@ -96,7 +104,7 @@ SYNC
      Создание коммита и перенос в локальную ветку требуют подтверждений.
      Рабочие копии слияния сохраняются, их пути печатаются в терминале.
      Незавершённые операции в основной рабочей папке нужно завершить вручную.
-  7. Отмена сохранённых настроек. Файл ~/.config/github_sync/rvburov.json
+  7. Отмена сохранённых настроек. Файл ~/.config/github_sync/<владелец>.json
      создаётся при первом сохранении выбора. Действует и для check, и для sync,
      в том числе при указании --root. Скрытые ветки остаются в отчёте.
   8. Полная повторная проверка. После изменения веток обновляется информация
@@ -121,6 +129,7 @@ SYNC
 
 
 Опции обеих команд:
+    --owner ИМЯ              владелец GitHub; без параметра — из Git remote
     --root /путь/к/проектам    по умолчанию каталог этого .py
     --depth N                ограничить глубину поиска (по умолчанию без лимита)
     --timeout 120            таймаут отдельной команды, секунд
@@ -154,7 +163,7 @@ from urllib.parse import urlsplit
 import uuid
 import webbrowser
 
-OWNER = "rvburov"
+OWNER = ""  # Выбирается в main до загрузки настроек и обращения к GitHub.
 ARCHIVE = "archive"
 RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 FETCH_PREFIX = f"refs/github-sync/{RUN_ID}"
@@ -265,16 +274,45 @@ def api(endpoint: str, pages: bool = False):
     return value
 
 
+def ssh_github_host(host: str) -> bool:
+    """Проверить SSH-псевдоним по эффективному HostName без сетевого подключения."""
+    if host.lower() == "github.com":
+        return True
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        return False
+    try:
+        output = command(["ssh", "-G", "-o", "CanonicalizeHostname=no", "--", host]).stdout
+    except SyncError:
+        return False
+    values = {}
+    for line in output.splitlines():
+        pair = line.split(None, 1)
+        if len(pair) == 2:
+            values[pair[0].lower()] = pair[1].strip().lower()
+    hostname, port = values.get("hostname"), values.get("port", "22")
+    return (hostname == "github.com" and port in {"22", "443"}
+            or hostname == "ssh.github.com" and port == "443")
+
+
 def github_id(url: str) -> str | None:
-    """Только обычные github.com HTTPS/SSH URLs; aliases и локальные пути исключены."""
-    if url.startswith("git@github.com:"):
-        path = url[len("git@github.com:"):]
+    """GitHub HTTPS/SSH URL; SSH-псевдоним должен вести на сервер GitHub."""
+    scp = re.fullmatch(r"(?:git@)?([A-Za-z0-9][A-Za-z0-9_.-]*):(.+)", url) if "://" not in url else None
+    if scp:
+        if not ssh_github_host(scp[1]):
+            return None
+        path = scp[2]
     else:
         try:
             parsed = urlsplit(url)
-            if parsed.hostname != "github.com" or parsed.scheme not in {"https", "ssh"}:
-                return None
             if parsed.query or parsed.fragment or parsed.password or (parsed.port and parsed.port not in {22, 443}):
+                return None
+            if parsed.scheme == "https":
+                if parsed.hostname != "github.com":
+                    return None
+            elif parsed.scheme == "ssh":
+                if parsed.username not in {None, "git"} or not ssh_github_host(parsed.hostname or ""):
+                    return None
+            else:
                 return None
             path = parsed.path.lstrip("/")
         except ValueError:
@@ -286,6 +324,46 @@ def github_id(url: str) -> str | None:
     if len(parts) != 2 or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) and part not in {".", ".."} for part in parts):
         return None
     return path.lower()
+
+
+def configure_owner(owner: str) -> None:
+    global OWNER, SETTINGS_PATH
+    owner = owner.strip().lower()
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?", owner):
+        raise SyncError("Некорректный --owner: укажите имя владельца GitHub, например romanburov05.")
+    OWNER = owner
+    SETTINGS_PATH = Path.home() / ".config" / "github_sync" / f"{OWNER}.json"
+
+
+def detect_owner(root: Path, max_depth: int | None = None) -> str:
+    """Определить единственного владельца из remote, не используя названия папок."""
+    paths, notices, _ = discover(root, max_depth)
+    if notices:
+        raise SyncError("Поиск проектов неполный. Укажите --owner ИМЯ. " + notices[0])
+    owners: set[str] = set()
+    for path in paths:
+        try:
+            remotes = git(path, "remote").splitlines()
+            identities: dict[str, set[str]] = {}
+            # Однозначный origin имеет приоритет над сторонними upstream.
+            if "origin" in remotes:
+                identities["origin"] = {identity for url in remote_urls(path, "origin")
+                                        if (identity := github_id(url))}
+            if identities.get("origin"):
+                selected = identities["origin"]
+            else:
+                selected = {identity for remote in remotes if remote != "origin"
+                            for url in remote_urls(path, remote) if (identity := github_id(url))}
+            owners.update(identity.split("/", 1)[0] for identity in selected)
+        except SyncError as exc:
+            raise SyncError(f"Не удалось определить владельца для {path}. Укажите --owner ИМЯ. {exc}") from exc
+    if not owners:
+        raise SyncError("Не удалось определить владельца по Git remote. Укажите --owner ИМЯ.")
+    if len(owners) != 1:
+        names = ", ".join(sorted(owners))
+        options = " или ".join(f"--owner {owner}" for owner in sorted(owners))
+        raise SyncError(f"Найдено несколько владельцев: {names}. Добавьте {options}.")
+    return owners.pop()
 
 
 def scoped_id(value: str | None) -> bool:
@@ -397,14 +475,14 @@ def select_remote(path: Path, remotes: list[str]) -> tuple[str, str, list[str]]:
             if identity and scoped_id(identity):
                 candidates[remote] = identity
     if not candidates:
-        reason = "нет remote rvburov (чужие и не-GitHub remote исключены)"
+        reason = f"нет remote {OWNER} (чужие и не-GitHub remote исключены)"
         return "", "", [reason]
     if "origin" in candidates:
         chosen = "origin"
     elif len(set(candidates.values())) == 1:
         chosen = sorted(candidates)[0]
     else:
-        return "", "", ["несколько разных репозиториев rvburov в remotes; требуется однозначный origin"]
+        return "", "", [f"несколько разных репозиториев {OWNER} в remotes; требуется однозначный origin"]
     notes = [f"Другие remotes не опрашивались: {', '.join(r for r in remotes if r != chosen)}"] if len(remotes) > 1 else []
     return chosen, candidates[chosen], notes
 
@@ -412,7 +490,7 @@ def select_remote(path: Path, remotes: list[str]) -> tuple[str, str, list[str]]:
 def check_destination(path: Path, remote: str, expected: str, push: bool = False) -> None:
     urls = remote_urls(path, remote, push)
     if len(urls) != 1 or github_id(urls[0]) != expected or not scoped_id(expected):
-        raise SyncError("Адрес remote изменился/неоднозначен или ведет за пределы rvburov; действие запрещено")
+        raise SyncError(f"Адрес remote изменился/неоднозначен или ведет за пределы {OWNER}; действие запрещено")
     # Git применяет insteadOf/pushInsteadOf, а HTTP может следовать redirect.
     # get-url уже раскрывает rewrite; запрещаем HTTP redirects за пределы URL.
     if push and config(path, f"remote.{remote}.mirror").lower() == "true":
@@ -564,7 +642,7 @@ def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
                         f"Существование репозитория не подтверждено. {exc}") from exc
     actual = str(meta.get("full_name", "")).lower()
     if not scoped_id(actual):
-        raise SyncError("Адрес больше не указывает на подтвержденный репозиторий rvburov. Проверка остановлена.")
+        raise SyncError(f"Адрес больше не указывает на подтвержденный репозиторий {OWNER}. Проверка остановлена.")
     if actual != row.identity:
         if not meta.get("id") or catalog.get(actual, {}).get("id") != meta["id"]:
             raise SyncError("GitHub вернул другое имя. Не удалось подтвердить совпадение ID репозитория.")
@@ -577,7 +655,7 @@ def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
 
 def api_heads(identity: str) -> dict[str, str]:
     if not scoped_id(identity):
-        raise SyncError("Проверка веток доступна только для rvburov")
+        raise SyncError(f"Проверка веток доступна только для {OWNER}")
     branches = api(f"repos/{identity}/branches?per_page=100", pages=True)
     try:
         return {b["name"]: b["commit"]["sha"] for b in branches}
@@ -655,7 +733,7 @@ class Settings:
 
 def _settings_identity(value: str) -> str:
     if not isinstance(value, str) or not scoped_id(value.lower()):
-        raise SyncError("В настройках допустимы только имена rvburov/репозиторий.")
+        raise SyncError(f"В настройках допустимы только имена {OWNER}/репозиторий.")
     return value.lower()
 
 
@@ -744,7 +822,7 @@ def save_settings(settings: Settings) -> None:
         if SETTINGS_PATH.is_symlink():
             raise SyncError("Файл настроек является ссылкой; запись отменена.")
         SETTINGS_PATH.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=".rvburov-", suffix=".tmp", dir=SETTINGS_PATH.parent)
+        descriptor, temporary = tempfile.mkstemp(prefix=".github-sync-", suffix=".tmp", dir=SETTINGS_PATH.parent)
         os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             descriptor = None
@@ -778,7 +856,7 @@ def _settings_repo_identity(path: Path) -> str:
 
 
 def external_path(value: str, identity: str) -> Path:
-    """Validate one actual Git root and its rvburov remote; never fetch/clone."""
+    """Validate one actual Git root and its selected owner's remote; never fetch/clone."""
     identity = _settings_identity(identity)
     path = _settings_path(value)
     if in_archive(Path(value).expanduser()) or in_archive(path):
@@ -1865,7 +1943,7 @@ def init_project(path: Path) -> bool:
 
 def clone_destination(identity: str, meta: dict, root: Path) -> Path:
     if not scoped_id(identity):
-        raise SyncError("Клонирование разрешено только для rvburov")
+        raise SyncError(f"Клонирование разрешено только для {OWNER}")
     name = meta.get("name", identity.split("/")[1])
     if (not isinstance(name, str) or f"{OWNER}/{name}".lower() != identity
             or name.casefold() in {".", "..", ".git"} or "/" in name):
@@ -2258,7 +2336,7 @@ class Session:
         elif kind == "local":
             choices = [("private", "Создать пустой приватный репозиторий и добавить origin")]
             if attachable:
-                choices.append(("attach", "Добавить origin существующего репозитория rvburov"))
+                choices.append(("attach", f"Добавить origin существующего репозитория {OWNER}"))
         else:
             choices = [("init", "Начать локальный Git-проект в этой папке")]
         choices.append(("exclude", "Исключить из проверок до отмены в настройках"))
@@ -2582,9 +2660,10 @@ class Session:
 
 def main() -> int:
     global TIMEOUT, NO_COLOR
-    parser = argparse.ArgumentParser(description=f"Проверка и интерактивная синхронизация GitHub {OWNER}", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Инструкция и правила сохранности данных — в начале этого .py. Два режима: check и sync.")
+    parser = argparse.ArgumentParser(description="Проверка и интерактивная синхронизация проектов выбранного владельца GitHub", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Инструкция и правила сохранности данных — в начале этого .py. Два режима: check и sync.")
     parser.add_argument("command", choices=("check", "sync"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--owner", help="владелец GitHub; по умолчанию определяется по Git remote найденных проектов")
     parser.add_argument("--depth", type=int, help="ограничить глубину поиска, по умолчанию без лимита")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--json", type=Path, dest="json_path")
@@ -2609,6 +2688,10 @@ def main() -> int:
     version = re.search(r"(\d+)\.(\d+)", command(["git", "--version"]).stdout)
     if not version or tuple(map(int, version.groups())) < (2, 38):
         parser.error("Требуется Git 2.38+ для безопасной проверки слияний")
+    try:
+        configure_owner(args.owner if args.owner is not None else detect_owner(root, args.depth))
+    except SyncError as exc:
+        parser.error(str(exc))
     cleanup_paths: list[Path] = []
     results = []
     report = {"owner": OWNER, "root": str(root), "run": RUN_ID, "command": args.command,
@@ -2619,6 +2702,8 @@ def main() -> int:
         report["started_at"] = started
         say(f"GitHub / {OWNER}    {started}", "title")
         say(f"Папка — {root}. Проекты в archive исключены.", "muted")
+        say("Владелец задан через --owner." if args.owner is not None
+            else "Владелец определён по Git remote. Для явного выбора: --owner ИМЯ.", "muted")
         session = Session(root, args.depth, load_settings(), cleanup_paths, results)
         session.scan()
         report.update({"repos": [asdict(row) for row in session.rows],

@@ -624,6 +624,229 @@ class ArchiveScopeTests(unittest.TestCase):
         command.assert_not_called()
 
 
+class FileMenuTests(unittest.TestCase):
+    """Use local Git repositories. No GitHub or SSH connection is made."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.home / "projects"
+        self.path = self.root / "sample"
+        self.path.mkdir(parents=True)
+        self.identity = "mine/sample"
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "PROJECTS_ROOT", self.root))
+        stack.enter_context(mock.patch.object(Path, "home", return_value=self.home))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", sync.SSHConnection("mine", "github.com", ("false",))))
+        self.login = stack.enter_context(mock.patch.object(sync, "verify_ssh_login"))
+        self.out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.session = sync.Session(self.root, None, sync.Settings(), [], [], catalog={self.identity: {"git_only": True}})
+        self.git("init", "-q", "-b", "main", "--template=")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "core.autocrlf", "false")
+        self.url = "git@github.com:mine/sample.git"
+        self.git("remote", "add", "origin", self.url)
+        self.first = self.path / "first.txt"
+        self.second = self.path / "second.txt"
+        self.first.write_bytes(b"first\n")
+        self.second.write_bytes(b"second\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.tip = stack.enter_context(mock.patch.object(sync, "remote_sha", return_value=self.base))
+        self.first.write_bytes(b"mine\n")
+        self.b = sync.Branch("main", self.base, "main", self.base, state="equal")
+        self.row = sync.Repo(str(self.path), identity=self.identity, remote_identity=self.identity,
+                             remote="origin", current="main", fetched=True, comparison="git", git_only=True,
+                             branches=[self.b], dirty=sync.status_files(self.path))
+        self.session.rows = [self.row]
+        stack.enter_context(mock.patch.object(self.session, "inspect", return_value=self.row))
+
+    def git(self, *args):
+        return sync.git(self.path, *args)
+
+    def menu(self, *answers):
+        self.row.dirty = sync.status_files(self.path)
+        with mock.patch.object(sync, "prompt", side_effect=answers):
+            self.session.projects("projects")
+
+    def test_commit_one_preserves_other_staged_and_working_versions(self):
+        self.second.write_bytes(b"staged\n")
+        self.git("add", "second.txt")
+        self.second.write_bytes(b"later\n")
+        self.menu("1", "3", "1", "one file", "да")
+        self.assertEqual(self.git("log", "-1", "--format=%s"), "one file", self.out.getvalue())
+        self.assertEqual(self.git("show", "HEAD:first.txt"), "mine")
+        self.assertEqual(self.git("show", "HEAD:second.txt"), "second")
+        self.assertEqual(self.git("show", ":second.txt"), "staged")
+        self.assertEqual(self.second.read_bytes(), b"later\n")
+        self.assertEqual(sync.status_files(self.path), ["MM second.txt"])
+        self.tip.assert_not_called()
+
+    def test_selected_staged_version_leaves_later_edits_unstaged(self):
+        self.git("add", "first.txt")
+        self.first.write_bytes(b"later\n")
+        self.menu("1", "3", "все", "подготовленное", "да")
+        self.assertEqual(self.git("show", "HEAD:first.txt"), "mine", self.out.getvalue())
+        self.assertEqual(self.first.read_bytes(), b"later\n")
+        self.assertEqual(sync.status_files(self.path), [" M first.txt"])
+
+    def test_untracked_only_and_literal_filenames(self):
+        self.first.write_bytes(b"first\n")
+        names = ["--one", "two [1].txt", "two 1.txt", "файл.txt"]
+        for name in names:
+            (self.path / name).write_bytes(b"new file\n")
+        edits = sync.file_edits(self.path)
+        keep = {"--one", "two [1].txt", "файл.txt"}
+        numbers = ",".join(str(i) for i, e in enumerate(edits, 1) if e.name in keep)
+        self.menu("1", "3", numbers, "new files", "да")
+        self.assertEqual(set(self.git("ls-tree", "-r", "--name-only", "-z", "HEAD").strip("\0").split("\0")),
+                         keep | {"first.txt", "second.txt"}, self.out.getvalue())
+        self.assertEqual(sync.status_files(self.path), ["?? two 1.txt"])
+
+    def test_range_includes_deletions_and_staged_addition(self):
+        self.first.unlink()
+        self.git("rm", "-q", "second.txt")
+        (self.path / "new.txt").write_bytes(b"added\n")
+        self.git("add", "new.txt")
+        self.menu("1", "3", "1-2,3", "replace", "да")
+        self.assertEqual(self.git("ls-tree", "--name-only", "HEAD"), "new.txt", self.out.getvalue())
+        self.assertFalse(sync.status_files(self.path))
+
+    def test_staged_rename_is_one_selection(self):
+        self.first.write_bytes(b"first\n")
+        self.git("mv", "first.txt", "renamed.txt")
+        self.menu("1", "3", "1", "rename", "да")
+        self.assertEqual(self.git("show", "HEAD:renamed.txt"), "first", self.out.getvalue())
+        self.assertFalse(sync.status_files(self.path))
+
+    def test_send_pushes_only_selected_commit_over_verified_ssh_route(self):
+        self.second.write_bytes(b"unselected\n")
+        self.git("add", "second.txt")
+        original = sync.git
+        pushed = []
+
+        def offline_git(path, *args):
+            if "push" in args:
+                self.assertEqual(args[-2], self.url)
+                sha = args[-1].split(":")[0]
+                self.assertEqual(args[-1], sha + ":refs/heads/main")
+                self.assertIn("--no-follow-tags", args)
+                self.assertFalse(any("force" in arg for arg in args))
+                self.assertEqual(original(path, "show", sha + ":second.txt"), "second")
+                self.tip.return_value = sha
+                pushed.append(sha)
+                return ""
+            return original(path, *args)
+
+        with mock.patch.object(sync, "git", side_effect=offline_git):
+            self.menu("1", "4", "1", "publish", "да", self.identity)
+        self.assertEqual(pushed, [self.git("rev-parse", "HEAD")], self.out.getvalue())
+        self.login.assert_called_once()
+        self.assertEqual(sync.status_files(self.path), ["M  second.txt"])
+
+    def test_cancel_push_keeps_commit(self):
+        self.menu("1", "4", "1", "save", "да", "")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.base, self.out.getvalue())
+        self.assertIn("Отправка отменена", self.out.getvalue())
+        self.login.assert_not_called()
+
+    def test_remote_moved_after_commit_and_refused_push(self):
+        self.tip.side_effect = [self.base, "f" * 40]
+        self.menu("1", "4", "1", "save", "да")
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.login.assert_not_called()
+
+    def test_cancel_before_commit_does_not_stage_new_files(self):
+        (self.path / "extra").write_bytes(b"new")
+        self.menu("1", "3", "все", "message", "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "")
+        self.assertIn("?? extra", sync.status_files(self.path))
+
+    def test_changed_content_during_confirmation_stops_before_commit(self):
+        def edit_then_confirm(question):
+            self.first.write_bytes(b"changed again\n")
+            return True
+        with mock.patch.object(sync, "confirm", side_effect=edit_then_confirm):
+            self.menu("1", "3", "1", "message")
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(self.first.read_bytes(), b"changed again\n")
+
+    def test_restore_only_selected_file_with_full_backup(self):
+        self.second.write_bytes(b"keep\n")
+        self.git("add", "second.txt")
+        self.menu("1", "5", "1", "да")
+        self.assertEqual(self.first.read_bytes(), b"first\n", self.out.getvalue())
+        self.assertEqual(self.git("show", ":second.txt"), "keep")
+        copy, = (self.home / "GitHubSync-Backups/mine").glob("*/sample")
+        self.assertEqual((copy / "first.txt").read_bytes(), b"mine\n")
+        self.assertEqual(sync.git(copy, "show", ":second.txt"), "keep")
+
+    def test_menu_two_preview_and_leave_changes_local(self):
+        (self.path / "extra").write_bytes(b"preview only\n")
+        self.row.dirty = sync.status_files(self.path)
+        with mock.patch.object(sync, "prompt", side_effect=["2", "1", "1", "2", "1", "6", "0"]):
+            self.session.run(report_shown=True)
+        self.assertIn("+preview only", self.out.getvalue())
+        self.assertIn("+mine", self.out.getvalue())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(sync.status_files(self.path), self.row.dirty)
+        self.tip.assert_not_called()
+
+    def test_retry_existing_commits_does_not_commit_leftovers(self):
+        self.second.write_bytes(b"remaining\n")
+        self.menu("1", "3", "1", "first", "да")
+        self.b.local = self.git("rev-parse", "HEAD")
+        self.b.state = "ahead"
+        with mock.patch.object(sync, "push_branch", return_value=True) as send:
+            self.menu("1", "7")
+        self.assertEqual(send.call_args.args[2], self.b.local)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.local)
+        self.assertEqual(sync.status_files(self.path), [" M second.txt"])
+
+    def test_unexpected_commit_tree_never_pushed(self):
+        self.second.write_bytes(b"added by hook\n")
+        original = sync.command
+
+        def hook(args, path=None, *rest, **kwargs):
+            if args[0] == "commit":
+                original(["add", "second.txt"], path, index_file=kwargs["index_file"])
+            return original(args, path, *rest, **kwargs)
+
+        with mock.patch.object(sync, "command", side_effect=hook), \
+                mock.patch.object(sync, "push_branch", side_effect=AssertionError("unexpected push")):
+            self.menu("1", "4", "1", "test hook", "да")
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertIn("состав файлов", self.out.getvalue())
+
+    def test_behind_branch_cannot_commit_and_send(self):
+        self.b.state = "behind"
+        self.menu("1", "4", "1", "no push")
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.tip.assert_not_called()
+
+    def test_readonly_and_duplicate_projects_offer_view_only(self):
+        self.row.readonly = True
+        self.menu("1", "0")
+        self.assertNotIn("Создать коммит", self.out.getvalue())
+        self.row.readonly = False
+        self.session.rows.append(sync.replace(self.row, path=str(self.root / "duplicate")))
+        self.assertTrue(self.session.file_reasons(self.row))
+
+    def test_changed_origin_prevents_local_and_remote_operations(self):
+        self.git("remote", "set-url", "origin", "git@github.com:other/sample.git")
+        self.menu("1", "4", "1", "message")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.login.assert_not_called()
+        self.tip.assert_not_called()
+
+
 class IncomingUpdateTests(unittest.TestCase):
     """Real offline Git histories. Only the remote tip and interactive answers are stubbed."""
 

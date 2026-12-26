@@ -152,11 +152,22 @@ SSH-псевдонимы проверяются через ssh -G без под�
      Резерв может содержать секреты. Затем скрипт повторяет пробу и проверяет
      ветки и содержимое файлов. Не редактируйте проект во время обновления.
      Входящие изменения, включая удаления, применяются локально без отправки.
-  2. Локальные изменения. Учитываются проекты с правками вне коммитов, включая
-     новые файлы. Через «Показать все проекты» можно открыть остальные копии.
-     В карточке доступны список файлов, изменения в индексе и в рабочей папке,
-     сравнение коммитов на GitHub, просмотр истории и отчёта, открытие папки
-     или страницы GitHub, работа с текущей веткой, тегами и режимом проверки.
+  2. Локальные изменения. Откройте проект и выберите действие.
+     1–2. Статистика и построчные различия. Новые файлы открываются по выбору.
+     3. Создать локальный коммит. 4. Создать коммит и отправить его по SSH.
+     Укажите номера файлов (1,3-5) или «все», введите комментарий и проверьте
+     состав коммита. Если файл уже подготовлен через git add, берётся версия
+     из индекса. Правки после git add и невыбранные файлы останутся локально.
+     Для остальных файлов коммит включает всю текущую версию или удаление.
+     Перед отправкой проверьте ветку и список коммитов. Git передаёт также
+     более ранние неопубликованные коммиты. Подтвердите отправку отдельно.
+     Отмена отправки сохраняет локальный коммит. Если остались правки,
+     в этом же меню можно отправить готовые коммиты без создания нового.
+     5. Вернуть выбранные отслеживаемые файлы и их индекс к последнему
+     локальному коммиту после проверенной копии всей папки с .git в
+     ~/GitHubSync-Backups/<логин>/. Новые файлы не удаляются.
+     6. Оставить изменения локально. Другие действия открывают карточку
+     проекта. Enter возвращает назад без подтверждения нового действия.
   3. Управление ветками. Сначала показаны проекты с отличиями видимых веток.
      Через «Показать все проекты» можно перейти к совпадающим веткам.
      Получение ветки, отправка коммитов и слияние — отдельные операции.
@@ -233,10 +244,10 @@ SSH-псевдонимы проверяются через ssh -G без под�
   Отправка на GitHub требует отдельного подтверждения после просмотра коммитов.
   Отправляется только выбранная ветка без принудительной перезаписи. Может
   запуститься CI/CD. Удаление ветки — отдельное действие в пункте 3.
-  Правки вне коммитов и подмодули разрешены только в описанных выше сценариях
-  получения обновлений. Новые и подготовленные к коммиту файлы, незавершённые
-  операции, detached HEAD, LFS, shallow/sparse/partial clone и неоднозначная
-  привязка блокируют обновления веток. Скрипт не делает reset, rebase или stash
+  Незакоммиченные правки и подмодули ограничивают действия с ветками.
+  Исключения описаны в пунктах 1, 2 и 5. Незавершённые операции Git,
+  detached HEAD, LFS, shallow/sparse/partial clone и неоднозначная привязка
+  блокируют изменение веток. Скрипт не делает reset, rebase или stash
   и не удаляет проекты. Замена адреса origin требует подтверждения плана. При clone автозагрузка LFS
   отключена. Вместо больших файлов могут остаться указатели.
 
@@ -346,7 +357,8 @@ def show_names(label: str, names: list[str], style: str = "muted") -> None:
 
 
 def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,),
-            *, input_text: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+            *, input_text: str | None = None, timeout: int | None = None,
+            index_file: Path | None = None) -> subprocess.CompletedProcess:
     limit = min(TIMEOUT, timeout) if timeout is not None else TIMEOUT
     env = os.environ.copy()
     # Не передаём старые данные авторизации GitHub дочерним процессам.
@@ -364,8 +376,11 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
             "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
             "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
             "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
+            "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
         }:
             env.pop(key, None)
+    if index_file is not None:
+        env["GIT_INDEX_FILE"] = str(index_file)
     env.update({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
                 "GIT_ASKPASS": "", "SSH_ASKPASS": "",
                 "GIT_OPTIONAL_LOCKS": "0",
@@ -1042,21 +1057,41 @@ class Repo:
     trial: UpdateTrial | None = None
 
 
-def status_files(path: Path) -> list[str]:
-    # -z сохраняет пробелы/переносы строк и rename-пары без парсинга quoted paths.
-    tokens = command(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=none"], path).stdout.split("\0")
-    rows = []
-    idx = 0
-    while idx < len(tokens):
-        token = tokens[idx]
-        idx += 1
+@dataclass(frozen=True)
+class FileEdit:
+    code: str
+    name: str
+    source: str = ""
+
+    @property
+    def line(self) -> str:
+        return self.code + " " + self.name + (" <- " + self.source if self.source else "")
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return (self.source, self.name) if "R" in self.code else (self.name,)
+
+    @property
+    def staged(self) -> bool:
+        return self.code[0] not in {" ", "?"}
+
+
+def file_edits(path: Path) -> list[FileEdit]:
+    # У rename исходное имя идёт отдельной записью. Не разбираем строку для показа.
+    tokens = iter(command(["status", "--porcelain=v1", "-z", "--untracked-files=all",
+                           "--ignore-submodules=none"], path).stdout.split("\0"))
+    edits = []
+    for token in tokens:
         if not token:
             continue
-        rows.append(token)
-        if len(token) > 2 and ("R" in token[:2] or "C" in token[:2]) and idx < len(tokens):
-            rows[-1] += " <- " + tokens[idx]
-            idx += 1
-    return rows
+        code = token[:2]
+        source = next(tokens, "") if "R" in code or "C" in code else ""
+        edits.append(FileEdit(code, token[3:], source))
+    return edits
+
+
+def status_files(path: Path) -> list[str]:
+    return [edit.line for edit in file_edits(path)]
 
 
 def worktrees(path: Path) -> dict[str, str]:
@@ -2093,7 +2128,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     if not counts:
         say("  Нет данных о ветках.", "muted")
     say("\n  Ветка только с одной стороны сама по себе не означает конфликт.", "muted")
-    say("  Общее обновление не затрагивает правки вне коммитов, теги, stash, LFS и подмодули.", "muted")
+    say("  Для переноса правок с резервом выберите пункт 1, для коммита и отправки — пункт 2.", "muted")
 
 
 _ARROWS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}
@@ -2317,7 +2352,8 @@ def pick(title: str, pairs: list):
     return pairs[int(key)][0] if key else None
 
 
-def assert_ready(row: Repo, branch: Branch | None = None, *, incoming: bool = False) -> None:
+def assert_ready(row: Repo, branch: Branch | None = None, *, incoming: bool = False,
+                 local_files: bool = False) -> None:
     path = Path(row.path)
     trial = row.trial if incoming else None
     if incoming and (not row.fetched or not branch or branch.name != row.current or branch.state != "behind"
@@ -2325,17 +2361,24 @@ def assert_ready(row: Repo, branch: Branch | None = None, *, incoming: bool = Fa
         raise SyncError("Нет проверенного обновления текущей ветки.")
     modules = trial and trial.modules
     edits = trial and trial.fingerprint
-    if (row.readonly or row.errors or (trial and trial.error) or (row.dirty and not edits)
+    if local_files and (incoming or not branch or branch.name != row.current or not branch.local
+                        or not row.fetched or row.dirty is None or not scoped_id(row.identity)
+                        or row.remote_identity != row.identity or row.unlinked
+                        or any(line[:2] in CONFLICT_CODES for line in row.dirty)):
+        raise SyncError("Нужна проверенная текущая ветка выбранного владельца без конфликтов.")
+    if (row.readonly or row.errors or (trial and trial.error) or (row.dirty and not (edits or local_files))
             or any(reason != SUBMODULES or not modules for reason in row.blockers)):
         raise SyncError("Проект не допущен к изменениям. Повторите проверку.")
     if in_archive(path.resolve()) or archived_git_dir(path):
         raise SyncError("Путь ведёт в архив. Действие отменено.")
     check_destination(path, row.remote, row.identity)
-    if (partial_clone(path) or status_files(path) != (row.dirty if edits else [])
+    if (partial_clone(path) or status_files(path) != (row.dirty if edits or local_files else [])
             or any(reason != SUBMODULES or not modules for reason in blockers(path))):
         raise SyncError("Рабочая папка изменилась или заблокирована. Повторите проверку в пункте 11.")
     if modules and not submodule_ff_safe(path, branch.local, branch.remote):
         raise SyncError("Обновление затрагивает подмодули. Действие отменено.")
+    if local_files and (path.resolve() != path or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path):
+        raise SyncError("Для действий с файлами нужен корень проверенного Git-проекта.")
     if not row.current or current_branch(path) != row.current:
         raise SyncError("Текущая ветка изменилась после проверки.")
     if branch is not None:
@@ -2507,6 +2550,134 @@ def update_with_edits(row: Repo, b: Branch, root: Path, *, github: bool = False,
             raise
 
 
+def select_edits(edits: list[FileEdit]) -> list[FileEdit]:
+    labels = [file_status(edit.line) for edit in edits]
+    for i, label in enumerate(labels, 1):
+        say(f"  {i:>3}.  {label}")
+    while True:
+        answer = prompt("Файлы — номер, 1,3-5 или «все». Enter — отмена", labels).strip()
+        if answer.casefold() in {"все", "всё", "all", "*"}:
+            return edits
+        try:
+            return [edits[n - 1] for n in parse_project_numbers(answer, len(edits))]
+        except SyncError as exc:
+            say("  " + str(exc).replace("Номер проекта", "Номер файла"), "warning")
+
+
+def literal_files(path: Path, args: list[str], names: list[str], *, index: Path | None = None) -> None:
+    """NUL-разделители и буквальные имена, в том числе с пробелами, '-' и '*'."""
+    if not names:
+        raise SyncError("Файлы не выбраны.")
+    command(["--literal-pathspecs", *args, "--pathspec-from-file=-", "--pathspec-file-nul"],
+            path, input_text="".join(name + "\0" for name in names), index_file=index)
+
+
+def selected_paths(path: Path, selected: list[FileEdit], edits: list[FileEdit]) -> list[str]:
+    counts = Counter(name for edit in edits for name in edit.paths)
+    names = [name for edit in selected for name in edit.paths]
+    available = set(edits)
+    if not names or any(edit not in available for edit in selected):
+        raise SyncError("Список файлов изменился. Повторите проверку.")
+    for name in names:
+        item = path / name
+        if (not name or counts[name] != 1 or name.endswith("/") or not name.isprintable()
+                or "\ufffd" in name or Path(name).is_absolute() or not item.is_relative_to(path)
+                or ".." in Path(name).parts or ".git" in Path(name).parts
+                or item.parent.resolve() != item.parent or item.is_symlink()
+                or (os.path.lexists(item) and not item.is_file())):
+            raise SyncError(f"Неоднозначный путь, ссылка или вложенный репозиторий — {name}. Выберите другие файлы.")
+    return names
+
+
+def selection_tree(path: Path, b: Branch, selected: list[FileEdit], index: Path, staged: str) -> str:
+    """Подготовленные файлы берём из индекса, остальные — из рабочей папки."""
+    command(["read-tree", b.local], path, index_file=index)
+    prepared = [name for edit in selected if edit.staged for name in edit.paths]
+    working = [name for edit in selected if not edit.staged for name in edit.paths]
+    if prepared:
+        literal_files(path, ["restore", "--staged", f"--source={staged}"], prepared, index=index)
+    if working:
+        literal_files(path, ["add", "--all"], working, index=index)
+    tree = command(["write-tree"], path, index_file=index).stdout.strip()
+    paths = command(["diff", "--name-only", "-z", "--no-renames", b.local, tree, "--"], path).stdout
+    if set(filter(None, paths.split("\0"))) != set(prepared + working):
+        raise SyncError("Подготовленный набор файлов отличается от выбора. Коммит отменён.")
+    if special_tree(path, tree):
+        raise SyncError("Проверьте изменения подмодулей или Git LFS вручную.")
+    return tree
+
+
+def commit_files(row: Repo, b: Branch, selected: list[FileEdit], message: str) -> str:
+    """Создаём коммит с отдельным индексом, не подмешивая остальную подготовку."""
+    path = Path(row.path)
+    if not message.strip() or not message.isprintable():
+        raise SyncError("Нужен непустой комментарий в одну строку.")
+    assert_ready(row, b, local_files=True)
+    selected_paths(path, selected, file_edits(path))
+    staged = git(path, "write-tree")
+    with tempfile.TemporaryDirectory(prefix="github-sync-commit-") as tmp:
+        base = Path(tmp).resolve()
+        index = base / "index"
+        tree = selection_tree(path, b, selected, index, staged)
+        section(f"КОММИТ   /   {row.identity}   /   {b.name}")
+        for edit in selected:
+            source = "из индекса" if edit.staged else "из рабочей папки"
+            say(f"  {file_status(edit.line)}   •   {source}")
+        if any(edit.staged and edit.code[1] != " " for edit in selected):
+            say("  Более поздние правки подготовленных файлов останутся локально.", "warning")
+        if any(edit.code == "??" for edit in selected):
+            say("  Есть новые файлы. Проверьте, что среди них нет паролей, ключей и личных данных.", "warning")
+        say(git(path, "diff", "--no-ext-diff", "--no-textconv", "--stat", b.local, tree))
+        say(f"  Комментарий — {message}", "title")
+        if not confirm(f"Создать локальный коммит из выбранных файлов ({len(selected)})?"):
+            return ""
+        assert_ready(row, b, local_files=True)
+        selected_paths(path, selected, file_edits(path))
+        if (git(path, "write-tree") != staged
+                or selection_tree(path, b, selected, base / "verify", staged) != tree):
+            raise SyncError("Файлы или индекс изменились после просмотра. Коммит отменён.")
+        backup_branch(row, b)
+        command(["commit", "-m", message], path, index_file=index)
+        sha = git(path, "rev-parse", "HEAD")
+        say(f"  ✓ Локальный коммит — {sha[:12]}.", "ok")
+        if (current_branch(path) != b.name or git(path, "rev-parse", f"{sha}^{{tree}}") != tree
+                or git(path, "rev-list", "--parents", "-1", sha).split() != [sha, b.local]
+                or git(path, "write-tree") != staged):
+            raise SyncError("После коммита изменились ветка, состав файлов или индекс. Проверьте проект перед отправкой.")
+        # Только рабочие версии требуют обновления реального индекса. Остальные записи не трогаем.
+        working = [name for edit in selected if not edit.staged for name in edit.paths]
+        if working:
+            literal_files(path, ["restore", "--staged", f"--source={sha}"], working)
+        return sha
+
+
+def undo_files(row: Repo, b: Branch, selected: list[FileEdit], root: Path) -> bool:
+    path = Path(row.path)
+    assert_ready(row, b, local_files=True)
+    names = selected_paths(path, selected, file_edits(path))
+    if any(edit.code not in {" M", " D", "M ", "D ", "MM", "MD"} for edit in selected):
+        raise SyncError("Отменять можно изменения и удаления отслеживаемых файлов. Новые файлы останутся на месте.")
+    if not (path / ".git").is_dir() or (path / ".git").is_symlink():
+        raise SyncError("Для резерва нужна основная рабочая папка с собственной .git.")
+    base = Path.home() / "GitHubSync-Backups" / OWNER
+    destination = base / f"{path.name}-{RUN_ID}-{uuid.uuid4().hex[:6]}" / path.name
+    check_backup_path(destination, root, path)
+    show_names("  Вернуть к последнему локальному коммиту", names, "warning")
+    say(f"  Резерв всей папки, включая .git и игнорируемые файлы — {destination}", "muted")
+    say("  Копия может содержать секреты. Не редактируйте проект до завершения.", "warning")
+    snapshot = project_snapshot(path)
+    if not confirm("Создать резерв и отменить правки выбранных файлов в рабочей папке и индексе?"):
+        return False
+    check_backup_path(destination, root, path)
+    backup_for_conversion(path, destination, snapshot)
+    assert_ready(row, b, local_files=True)
+    if project_snapshot(path) != snapshot:
+        raise SyncError("Содержимое проекта изменилось во время резервирования. Отмена правок остановлена.")
+    literal_files(path, ["restore", "--staged", "--worktree", f"--source={b.local}"], names)
+    say("  ✓ Выбранные файлы восстановлены из последнего локального коммита.", "ok")
+    return True
+
+
 def verify_repository(identity: str, meta: dict, *, allow_archived: bool = False) -> dict:
     """Проверяем повторно после выбора, включая смену владельца или видимости."""
     if not scoped_id(identity):
@@ -2519,7 +2690,7 @@ def verify_repository(identity: str, meta: dict, *, allow_archived: bool = False
     return fresh
 
 
-def push_branch(row: Repo, branch: Branch, target: str, meta: dict) -> bool:
+def push_branch(row: Repo, branch: Branch, target: str, meta: dict, *, local_files: bool = False) -> bool:
     path = Path(row.path)
     check_destination(path, row.remote, row.identity, push=True)
     if remote_sha(row, branch.remote_name) != branch.remote:
@@ -2544,7 +2715,9 @@ def push_branch(row: Repo, branch: Branch, target: str, meta: dict) -> bool:
         if not confirm("Отправить эти коммиты на GitHub? Это может запустить CI/CD."):
             return False
         verify_repository(row.identity, meta)
-    assert_ready(row, branch)
+    if local_files and (target != branch.local or branch.state not in {"ahead", "local-only"}):
+        raise SyncError("Отправка возможна только для проверенного коммита текущей ветки.")
+    assert_ready(row, branch, local_files=local_files)
     check_destination(path, row.remote, row.identity, push=True)
     if row.git_only and (remote_urls(path, row.remote) != urls or remote_urls(path, row.remote, True) != urls):
         raise SyncError("Адрес изменился во время подтверждения. Отправка отменена.")
@@ -3663,7 +3836,8 @@ class Session:
             reasons.append("Нет полной проверки Git для этой копии.")
         return reasons
 
-    def change(self, action: str, key: str, operation, row: Repo | None = None, *, incoming: bool = False) -> None:
+    def change(self, action: str, key: str, operation, row: Repo | None = None, *,
+               incoming: bool = False, local_files: bool = False) -> None:
         """Перепроверяем затронутую копию даже после частично выполненной операции."""
         record = {"action": action, "repo": key, "result": "interrupted"}
         if row:
@@ -3671,7 +3845,7 @@ class Session:
         self.results.append(record)
         try:
             if (self.catalog is None or key in self.settings.readonly or key in self.settings.excluded
-                    or (row and self.reasons(row, incoming=incoming))):
+                    or (row and (self.file_reasons(row) if local_files else self.reasons(row, incoming=incoming)))):
                 raise SyncError("Действие недоступно. Повторите проверку.")
             record["result"] = "done" if operation() else "skipped"
             if record["result"] == "skipped" and row is None:
@@ -4216,7 +4390,10 @@ class Session:
                 summary = f"тегов с отличиями — {len(row.tags)}"
             if row.dirty:
                 summary += f"   • изменённых файлов {len(row.dirty)}"
-            if self.reasons(row):
+            if view == "projects" and row.dirty:
+                if self.file_reasons(row):
+                    summary += "   [только просмотр]"
+            elif self.reasons(row):
                 summary += "   [изменение веток отключено]"
             name = row.identity or Path(row.path).name
             if sum(r.identity == row.identity for r in self.rows) > 1:
@@ -4240,6 +4417,8 @@ class Session:
         if view == "tags":
             self.tags(row)
             return
+        if row.dirty and not self.local_changes(row):
+            return
         while True:
             say(f"\n  {row.path}", "muted")
             for error in row.errors:
@@ -4256,7 +4435,7 @@ class Session:
                 choices.append(("maintenance", "Обслуживание проекта — origin и полная копия"))
             if row.dirty:
                 show_working_files(row, limit=4)
-                choices.append(("files", f"Локальные правки — файлы и различия ({len(row.dirty)})"))
+                choices.append(("files", f"Локальные изменения — файлы и коммиты ({len(row.dirty)})"))
             if b:
                 show_status(b.state, branch_summary(b), f"  * {b.name}  ")
                 if not reasons and b.state in SYNC_ACTIONS:
@@ -4280,7 +4459,8 @@ class Session:
             choices.append(("exclude", "Исключить из проверок"))
             action = menu(row.identity or Path(row.path).name, choices, size=11)
             if action == "files":
-                self.local_changes(row)
+                if not self.local_changes(row):
+                    return
             elif action == "compare":
                 webbrowser.open(f"https://github.com/{row.identity}/compare/{b.local}...{b.remote}")
             elif action == "detail":
@@ -4373,32 +4553,135 @@ class Session:
                 self.change(f"merge {b.name} → {target.name}", row.identity,
                             lambda: merge_into(row, b, target, remote), row)
 
-    @staticmethod
-    def local_changes(row: Repo) -> None:
-        section(f"ЛОКАЛЬНЫЕ ПРАВКИ   /   {row.path}")
-        show_working_files(row)
-        entries = row.dirty or []
-        if any(line.startswith("?? ") for line in entries):
-            say("  Файлы вне Git ещё не отслеживаются. Сравнивать их с коммитом пока нельзя.", "muted")
-        if any(line.startswith("?? ") and Path(line[3:]).name == ".DS_Store" for line in entries):
-            say("  .DS_Store хранит настройки Finder. Его можно исключить локально, добавив "
-                "строку .DS_Store в .git/info/exclude этого проекта.", "muted")
-        tracked = [line for line in entries if not line.startswith("?? ")]
-        if not tracked:
-            return
-        choices = [("stat", "Статистика по отслеживаемым файлам"), ("diff", "Показать изменения по строкам")]
-        while True:
-            action = menu("Просмотр без изменений", choices)
-            if not action:
-                return
-            flags = ["--stat"] if action == "stat" else []
-            for column, args, title in [(0, ["--cached"], "В индексе · подготовлено к коммиту"),
-                                        (1, [], "В рабочей папке · вне индекса")]:
-                if any(line[column] != " " for line in tracked):
-                    say(title, "title")
-                    result = git(Path(row.path), "diff", "--no-ext-diff", "--no-textconv", *args, *flags, "--")
-                    say(result or "Для этого состояния Git не вернул разницу. Обновите проверку в пункте 11.")
+    def file_reasons(self, row: Repo) -> list[str]:
+        # Здесь изменения — предмет операции. Все остальные ограничения остаются.
+        reasons = self.reasons(replace(row, dirty=[]) if row.dirty else row)
+        if not scoped_id(row.identity) or row.identity != row.remote_identity:
+            reasons.append("Не подтверждён адрес репозитория выбранного аккаунта.")
+        if not active_branch(row) or any(line[:2] in CONFLICT_CODES for line in row.dirty or []):
+            reasons.append("Нужна текущая ветка с коммитом без нерешённых конфликтов.")
+        if row.identity in self.settings.readonly or row.identity in self.settings.excluded:
+            reasons.append("Настройки исключают изменение проекта.")
+        return reasons
 
+    def commit_or_send(self, row: Repo, b: Branch, selected: list[FileEdit], message: str, send: bool) -> bool:
+        path = Path(row.path)
+        if send:
+            if not self.authenticated or not b.remote_name or b.state not in {"equal", "ahead", "local-only"}:
+                raise SyncError("Для отправки нужна проверенная ветка без входящих коммитов. См. пункты 1 и 5.")
+            assert_ready(row, b, local_files=True)
+            check_destination(path, row.remote, row.identity, push=True)
+            if remote_sha(row, b.remote_name) != b.remote:
+                raise SyncError("Ветка GitHub изменилась. Повторите проверку в пункте 11.")
+            if b.remote:
+                git(path, "merge-base", "--is-ancestor", b.remote, b.local)
+            else:
+                say("  На GitHub будет опубликована новая ветка со всей её историей.", "warning")
+            if b.state == "ahead":
+                count = git(path, "rev-list", "--count", f"{b.remote}..{b.local}")
+                say(f"  В отправку войдут и предыдущие локальные коммиты этой ветки — {count}.", "warning")
+            say(f"  Отправка по SSH в {row.identity} / {b.remote_name} потребует отдельного подтверждения.", "muted")
+        target = b.local
+        if selected:
+            target = commit_files(row, b, selected, message)
+            if not target:
+                return False
+        if not send:
+            return bool(selected)
+        if not selected and b.state not in {"ahead", "local-only"}:
+            raise SyncError("Нет готовых коммитов для отправки.")
+        branch = replace(b, local=target, state="ahead" if b.remote else "local-only")
+        try:
+            current = replace(row, dirty=status_files(path))
+            if not push_branch(current, branch, target, self.catalog[row.identity], local_files=True):
+                say("  Отправка отменена. Коммиты сохранены локально.", "warning")
+                return bool(selected)
+        except (SyncError, OSError):
+            say(f"  Коммит {target[:12]} есть локально. Отправка не подтверждена. Выберите пункт 11.", "warning")
+            raise
+        return True
+
+    def local_changes(self, row: Repo) -> bool:
+        """True открывает карточку проекта. После операции возвращаемся к обновлённому списку."""
+        path = Path(row.path)
+        section(f"ЛОКАЛЬНЫЕ ИЗМЕНЕНИЯ   /   {row.identity or path.name}")
+        show_working_files(row, limit=8)
+        reasons = self.file_reasons(row)
+        b = active_branch(row)
+        choices = [("stat", "Статистика изменений"), ("diff", "Показать изменения по строкам")]
+        if reasons:
+            wrapped("  Только просмотр. " + " ".join(reasons), "warning")
+        else:
+            if b.state not in {"equal", "ahead", "local-only"}:
+                say("  Перед отправкой разберите отличия текущей ветки в пунктах 1, 3 или 5.", "warning")
+            choices += [("commit", "Создать коммит"), ("send", "Создать коммит и отправить на GitHub"),
+                        ("undo", "Отменить изменения с резервной копией"), ("keep", "Оставить изменения локально")]
+            if b.state in {"ahead", "local-only"}:
+                choices.append(("push", "Отправить уже готовые коммиты без новых правок"))
+        choices.append(("details", "Другие действия с проектом"))
+        while True:
+            action = menu(row.identity or path.name, choices)
+            if action in {"stat", "diff"}:
+                self.file_diff(row, action)
+                continue
+            if not action or action == "keep":
+                return False
+            if action == "details":
+                return True
+            if reasons or not b:
+                return False
+            if action == "push":
+                self.change("push " + b.name, row.identity,
+                            lambda: self.commit_or_send(row, b, [], "", True), row, local_files=True)
+                return False
+            edits = file_edits(path)
+            if [e.line for e in edits] != row.dirty:
+                raise SyncError("Список файлов изменился. Выберите проект заново.")
+            if action == "undo":
+                say("  Отмена правок доступна для изменённых и удалённых отслеживаемых файлов.", "warning")
+                edits = [e for e in edits if e.code in {" M", " D", "M ", "D ", "MM", "MD"}]
+                if not edits:
+                    say("  Подходящих файлов нет. Новые файлы не удаляются.", "muted")
+                    continue
+            section("ВЫБЕРИТЕ ФАЙЛЫ")
+            selected = select_edits(edits)
+            if not selected:
+                continue
+            if action == "undo":
+                self.change("restore files", row.identity, lambda: undo_files(row, b, selected, self.root),
+                            row, local_files=True)
+            else:
+                message = prompt("Комментарий к коммиту. Enter — отмена").strip()
+                if not message:
+                    continue
+                self.change("commit and push" if action == "send" else "commit", row.identity,
+                            lambda: self.commit_or_send(row, b, selected, message, action == "send"),
+                            row, local_files=True)
+            return False
+
+    @staticmethod
+    def file_diff(row: Repo, action: str) -> None:
+        flags = ["--stat"] if action == "stat" else []
+        for column, args, title in [(0, ["--cached"], "В индексе · подготовлено к коммиту"),
+                                    (1, [], "В рабочей папке · вне индекса")]:
+            if any(line[column] != " " and not line.startswith("?? ") for line in row.dirty or []):
+                say(title, "title")
+                result = git(Path(row.path), "diff", "--no-ext-diff", "--no-textconv", *args, *flags, "--")
+                say(result or "Для этого состояния Git не вернул разницу. Обновите проверку в пункте 11.")
+        new = [line[3:] for line in row.dirty or [] if line.startswith("?? ")]
+        if new:
+            show_names(f"  Новые файлы ({len(new)}) без предыдущей версии в Git", new, "local")
+            if action == "diff":
+                name = pick("Просмотреть новый файл", [(n, n) for n in new])
+                if name:
+                    path = Path(row.path)
+                    edit = FileEdit("??", name)
+                    selected_paths(path, [edit], file_edits(path))
+                    result = command(["diff", "--no-index", "--no-ext-diff", "--no-textconv",
+                                      "--", "/dev/null", "./" + name], path, (0, 1))
+                    say(result.stdout or "  Пустой файл.")
+            if any(Path(name).name == ".DS_Store" for name in new):
+                say("  .DS_Store хранит настройки Finder. Добавьте .DS_Store в .git/info/exclude для локального исключения.", "muted")
     @staticmethod
     def view(row: Repo, b: Branch) -> None:
         path = Path(row.path)
@@ -4431,7 +4714,8 @@ class Session:
                     if b.local == b.remote:
                         break
             elif action == "work":
-                Session.local_changes(row)
+                show_working_files(row)
+                Session.file_diff(row, "diff")
             else:
                 args = [left, right]
                 if action == "stat":

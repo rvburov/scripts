@@ -21,7 +21,7 @@ SPEC.loader.exec_module(sync)
 
 class OwnerTests(unittest.TestCase):
     def setUp(self):
-        for name in ("OWNER", "SETTINGS_PATH", "TIMEOUT", "NO_COLOR", "API_MODE", "SSH_ACTIVE"):
+        for name in ("OWNER", "SETTINGS_PATH", "TIMEOUT", "NO_COLOR", "API_MODE", "SSH_ACTIVE", "PROJECTS_ROOT"):
             value = getattr(sync, name)
             self.addCleanup(setattr, sync, name, value)
 
@@ -495,6 +495,133 @@ class PushAddressTests(unittest.TestCase):
         sync.git(self.repo, "config", f"remote.{self.url}.pushurl", "git@github.com:other/project.git")
         with self.assertRaisesRegex(sync.SyncError, "remote"):
             self.check_address()
+
+
+class ArchiveScopeTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "archive" / "projects"
+        self.root.mkdir(parents=True)
+        scope = mock.patch.object(sync, "PROJECTS_ROOT", self.root)
+        scope.start()
+        self.addCleanup(scope.stop)
+
+    def test_only_root_archive_supplies_excluded_names(self):
+        hidden = self.root / "ArChIvE" / "hidden"
+        visible = self.root / "group" / "archive" / "visible"
+        for repo in (hidden, visible):
+            (repo / ".git").mkdir(parents=True)
+        linked = self.root / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text("gitdir: ../ArChIvE/hidden/.git/worktrees/linked\n")
+        names = set()
+        paths, notices, plain = sync.discover(self.root, archived_names=names)
+        self.assertEqual((paths, notices, plain), ([visible], [], []))
+        self.assertEqual(names, {"hidden"})
+        self.assertTrue(sync.in_archive(hidden))
+        self.assertFalse(sync.in_archive(visible))
+        self.assertFalse(sync.in_archive(self.base / "other" / "archive" / "repo"))
+
+    def test_conversion_backup_includes_empty_and_ignored_archive_contents(self):
+        project = self.root / "project"
+        (project / ".git" / "objects").mkdir(parents=True)
+        empty = Path("artifacts/bin/Client.Tests.Network/release/EmptyFiles/archive")
+        (project / empty).mkdir(parents=True)
+        (project / "archive").mkdir()
+        (project / ".gitignore").write_text("/archive/\n")
+        local = Path("archive/local.bin")
+        (project / local).write_bytes(b"uncommitted\x00")
+        dest = self.base / "backups" / "run" / project.name
+        before = sync.project_snapshot(project)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sync.backup_for_conversion(project, dest, before)
+        self.assertTrue((dest / empty).is_dir())
+        self.assertEqual((dest / local).read_bytes(), b"uncommitted\x00")
+        self.assertEqual(sync.project_snapshot(dest), before)
+        expected = sync.project_snapshot(project, include_objects=False)
+        (project / local).write_bytes(b"changed")
+        self.assertNotEqual(sync.project_snapshot(project, include_objects=False), expected)
+        self.assertEqual(sync.project_snapshot(dest), before)
+
+    def test_snapshot_refuses_the_protected_tree(self):
+        hidden = self.root / "archive" / "hidden"
+        hidden.mkdir(parents=True)
+        for path in (self.root, hidden):
+            with self.subTest(path=path), self.assertRaises(sync.SyncError):
+                sync.project_snapshot(path)
+
+    def test_alias_to_projects_root_cannot_bypass_archive_checks(self):
+        hidden = self.root / "archive" / "hidden"
+        (hidden / ".git").mkdir(parents=True)
+        linked = self.root / "linked"
+        linked.mkdir()
+        (linked / ".git").write_text("gitdir: ../archive/hidden/.git/worktrees/linked\n")
+        alias = self.base / "alias"
+        try:
+            alias.symlink_to(self.root, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with self.assertRaises(sync.SyncError):
+            sync.project_snapshot(alias)
+        self.assertEqual(sync.discover(alias), ([], [], []))
+
+    def test_project_links_to_root_archive_are_copied_without_following_them(self):
+        hidden = self.root / "archive" / "hidden"
+        hidden.mkdir(parents=True)
+        project = self.root / "project"
+        project.mkdir()
+        link = project / "archive"
+        try:
+            link.symlink_to(hidden, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        snapshot = sync.project_snapshot(project)
+        self.assertEqual(set(snapshot), {Path("archive")})
+        dest = self.base / "backups" / "run" / project.name
+        with contextlib.redirect_stdout(io.StringIO()):
+            sync.backup_for_conversion(project, dest, snapshot)
+        self.assertTrue((dest / "archive").is_symlink())
+        self.assertEqual((dest / "archive").readlink(), hidden)
+        with self.assertRaises(sync.SyncError):
+            sync.project_snapshot(link)
+
+    def test_init_still_checks_for_git_repositories_inside_nested_archive(self):
+        project = self.root / "new"
+        nested = project / "archive" / "other"
+        nested.mkdir(parents=True)
+        with mock.patch.object(sync, "confirm", return_value=False) as confirm:
+            self.assertFalse(sync.init_project(project))
+            confirm.assert_called_once()
+            (nested / ".git").mkdir()
+            with self.assertRaisesRegex(sync.SyncError, "вложенный Git-проект"):
+                sync.init_project(project)
+
+    def test_custom_root_allows_json_in_project_archive(self):
+        root = self.base / "custom"
+        dest = root / "project" / "archive" / "report.json"
+        dest.parent.mkdir(parents=True)
+        argv = ["github_sync.py", "check", "--root", str(root), "--json", str(dest)]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sync.shutil, "which", return_value="git"), \
+                mock.patch.object(sync, "command", return_value=mock.Mock(stdout="git version 2.47.1")), \
+                mock.patch.object(sync, "detect_owner", side_effect=EOFError) as detect:
+            self.assertEqual(sync.main(), 0)
+        detect.assert_called_once_with(root, None)
+        self.assertFalse(sync.in_archive(dest))
+        self.assertTrue(sync.in_archive(root / "archive" / "other"))
+
+    def test_custom_root_controls_json_exclusion_before_owner_detection(self):
+        root = self.base / "custom"
+        root.mkdir()
+        argv = ["github_sync.py", "check", "--root", str(root), "--json", str(root / "Archive" / "report.json")]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sync, "command") as command, \
+                contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as stopped:
+            sync.main()
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("--json", errors.getvalue())
+        self.assertIn("archive", errors.getvalue())
+        command.assert_not_called()
 
 
 class SyncMenuTests(unittest.TestCase):

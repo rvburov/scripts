@@ -5,7 +5,7 @@
 ЗАПУСК ИЗ ПАПКИ СО СКРИПТОМ
     python3 github_sync.py
 
-Скрипт находит владельцев по адресам локальных проектов вне archive и показывает
+Скрипт находит владельцев по адресам активных локальных проектов и показывает
 сохранённые логины. Выбирайте аккаунт по имени. Enter или 0 — выход.
 Если логина нет, выберите «Добавить аккаунт вручную», введите логин,
 затем выберите «Настроить SSH, сохранить и проверить». Для уже найденного
@@ -83,9 +83,11 @@ SSH-псевдонимы проверяются через ssh -G без под�
   - При каждом запуске ищет проекты заново. Подходят любые имена и уровни
     вложенности папок, в том числе скрытые каталоги. Обход останавливается
     на корне каждого Git-проекта. Символические ссылки не используются.
-  - В archive (без учета регистра) читает только список имен папок первого
-    уровня. В архивные проекты не заходит и Git там не запускает. Если активной
-    копии нет, одноименный проект на GitHub пропускается, включая clone.
+  - Исключается только archive в корне папки проектов (без учёта регистра).
+    Вложенные папки archive внутри проектов входят в резервную копию и её проверку.
+    В корневом архиве скрипт читает только имена папок первого уровня. В проекты
+    там не заходит и Git не запускает. Если активной копии нет, одноимённый
+    проект на GitHub пропускается, включая clone.
     Переименованные архивные копии и проекты внутри групп в archive по этому
     списку распознать нельзя. Если в архиве есть копия с другим именем,
     пропустите предложение clone. Статус Archived на GitHub учитывается отдельно.
@@ -268,6 +270,8 @@ import webbrowser
 CONFIG_DIR = Path.home() / ".config" / "github_sync"
 ACCOUNTS_PATH = CONFIG_DIR / "_accounts.json"  # Имя с _ не совпадёт с логином GitHub.
 OWNER = ""  # Выбирается в main до загрузки настроек и обращения к GitHub.
+DEFAULT_ROOT = Path(__file__).resolve().parent
+PROJECTS_ROOT = DEFAULT_ROOT  # main устанавливает корень до выбора владельца.
 ARCHIVE = "archive"
 RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 FETCH_PREFIX = f"refs/github-sync/{RUN_ID}"
@@ -865,33 +869,40 @@ def open_catalog(force_git: bool) -> tuple[dict[str, dict], str]:
         return {}, f"Открытый каталог недоступен. {exc}"
 
 
-def in_archive(path: Path) -> bool:
-    return any(part.casefold() == ARCHIVE for part in path.parts)
+def in_archive(path: Path, root: Path | None = None) -> bool:
+    """Исключаем только <корень проектов>/archive и всё под ним."""
+    base = PROJECTS_ROOT if root is None else root.absolute()
+    try:
+        parts = Path(os.path.abspath(path)).relative_to(base).parts
+    except ValueError:  # Внешний путь, в том числе на другом диске.
+        return False
+    return bool(parts) and parts[0].casefold() == ARCHIVE
 
 
-def archived_git_dir(folder: Path) -> bool:
+def archived_git_dir(folder: Path, root: Path | None = None) -> bool:
     """У рабочей копии вне архива общая база Git может находиться в архиве."""
     marker = folder / ".git"
     gitdir = marker.resolve()
-    if in_archive(gitdir):
+    if in_archive(gitdir, root):
         return True
     if marker.is_file():
         with marker.open("rb") as handle:
             line = os.fsdecode(handle.readline(8192)).rstrip("\r\n")
         if line.startswith("gitdir: "):
             gitdir = (folder / line[8:]).resolve()
-            if in_archive(gitdir):
+            if in_archive(gitdir, root):
                 return True
     common = gitdir / "commondir"
     if common.is_file():
         target = os.fsdecode(common.read_bytes()).rstrip("\r\n")
-        return in_archive((gitdir / target).resolve())
+        return in_archive((gitdir / target).resolve(), root)
     return False
 
 
 def discover(root: Path, max_depth: int | None = None,
              archived_names: set[str] | None = None) -> tuple[list[Path], list[str], list[str]]:
-    if in_archive(root) or in_archive(root.resolve()):
+    resolved_root = root.resolve()
+    if in_archive(root) or in_archive(resolved_root):
         raise SyncError("Папка archive и все ее подпапки исключены из поиска")
     found: list[Path] = []
     notices: list[str] = []
@@ -903,7 +914,7 @@ def discover(root: Path, max_depth: int | None = None,
             marker = folder / ".git"
             if marker.is_symlink() or marker.exists():
                 plain.discard(top)
-                if not archived_git_dir(folder):
+                if not archived_git_dir(folder, resolved_root):
                     found.append(folder)
                 continue
             if (folder / "HEAD").is_file() and (folder / "objects").is_dir() and (folder / "config").is_file():
@@ -915,7 +926,7 @@ def discover(root: Path, max_depth: int | None = None,
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                     child = Path(entry.path)
-                    if entry.name.casefold() == ARCHIVE:
+                    if depth == 0 and entry.name.casefold() == ARCHIVE:
                         if archived_names is not None:
                             # Только имена, без обхода проектов или чтения их .git.
                             try:
@@ -2728,8 +2739,8 @@ def init_project(path: Path) -> bool:
         for parent in (folder, *folder.parents):
             if os.path.lexists(parent / ".git") or ((parent / "HEAD").is_file() and (parent / "objects").is_dir() and (parent / "config").is_file()):
                 raise SyncError("Git-проект уже существует здесь или в родительской папке")
-        # Проверяем только структуру: в archive и вложенные проекты не заходим.
-        pending = [folder]
+        # Вложенные папки archive проверяем на наличие самостоятельных Git-проектов.
+        pending = [folder.resolve()]
         while pending:
             current = pending.pop()
             if os.path.lexists(current / ".git") or ((current / "HEAD").is_file() and (current / "objects").is_dir() and (current / "config").is_file()):
@@ -2737,10 +2748,11 @@ def init_project(path: Path) -> bool:
             try:
                 with os.scandir(current) as entries:
                     for entry in entries:
-                        if entry.name.casefold() == ARCHIVE:
-                            raise SyncError("Папка содержит archive; её нельзя превращать в общий Git-проект")
                         if entry.is_dir(follow_symlinks=False):
-                            pending.append(Path(entry.path))
+                            child = Path(entry.path)
+                            if entry.name.casefold() == ARCHIVE and in_archive(child):
+                                raise SyncError("В папке есть корневой архив проектов. Выберите отдельный проект.")
+                            pending.append(child)
             except OSError as exc:
                 raise SyncError(f"Не удалось проверить папку перед git init: {exc}") from exc
         return folder
@@ -2766,7 +2778,7 @@ def clone_destination(identity: str, meta: dict, root: Path) -> Path:
 
 def clone_missing(identity: str, meta: dict, root: Path, *, confirmed: bool = False) -> bool:
     destination = clone_destination(identity, meta, root)
-    if in_archive(destination):
+    if in_archive(destination, root):
         say(f"  • Пропуск clone {identity} — каталог archive зарезервирован", "warning")
         return False
     if os.path.lexists(destination):
@@ -2906,6 +2918,10 @@ def conversion_config(row: Repo) -> tuple[bytes, list[str]]:
 
 def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
     """Фиксируем содержимое, тип и права файлов. Символические ссылки не раскрываем."""
+    resolved = path.resolve()
+    if in_archive(path) or in_archive(resolved):
+        raise SyncError("Нельзя резервировать проекты из корневого архива.")
+    path = resolved
     result = {}
 
     def visit(folder: Path) -> None:
@@ -2922,8 +2938,8 @@ def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
                         raise SyncError(f"Ссылка внутри базы Git — {rel}. Нужна ручная проверка.")
                     value = os.readlink(item)
                 elif stat.S_ISDIR(mode):
-                    if entry.name.casefold() == ARCHIVE and rel.parts[0] != ".git":
-                        raise SyncError(f"В проекте есть папка {rel}. Резервирование остановлено до входа в archive.")
+                    if entry.name.casefold() == ARCHIVE and in_archive(item):
+                        raise SyncError("Резервная копия захватила бы корневой архив. Выберите отдельный проект.")
                     value = None
                     visit(item)
                 elif stat.S_ISREG(mode):
@@ -3550,7 +3566,7 @@ class Session:
                 destination = clone_destination(identity, meta, self.root)
             except SyncError:
                 continue
-            if not in_archive(destination) and not os.path.lexists(destination):
+            if not in_archive(destination, self.root) and not os.path.lexists(destination):
                 result.append((identity, meta, destination))
         return result
 
@@ -4266,14 +4282,14 @@ class Session:
 
 
 def main() -> int:
-    global TIMEOUT, NO_COLOR
+    global TIMEOUT, NO_COLOR, PROJECTS_ROOT
     parser = argparse.ArgumentParser(
         description="В терминале без команды — выбор аккаунта GitHub, полный отчёт и меню.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Инструкция и правила сохранности данных — в начале файла.")
     parser.add_argument("command", nargs="?", choices=("check", "sync"),
                         help="check — только отчёт, sync — проверка и меню с краткой сводкой")
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
+    parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--owner", help="указать владельца GitHub и пропустить выбор аккаунта")
     parser.add_argument("--no-gh", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--git-only", "--ssh-only", action="store_true",
@@ -4289,14 +4305,17 @@ def main() -> int:
     if (args.depth is not None and args.depth < 1) or args.timeout < 1:
         parser.error("--depth и --timeout должны быть положительными")
     TIMEOUT = args.timeout
-    for location in (args.root, args.json_path):
-        if location is not None:
-            requested = location.expanduser().absolute()
-            if in_archive(requested) or in_archive(requested.resolve()):
-                parser.error("--root и --json не могут указывать в archive")
-    root = args.root.expanduser().resolve()
+    requested = args.root.expanduser().absolute()
+    root = requested.resolve()
+    if in_archive(requested, DEFAULT_ROOT) or in_archive(root, DEFAULT_ROOT):
+        parser.error("--root не может указывать в корневую папку archive")
     if not root.is_dir():
         parser.error("--root должен быть существующей папкой")
+    PROJECTS_ROOT = root
+    if args.json_path is not None:
+        requested = args.json_path.expanduser().absolute()
+        if in_archive(requested) or in_archive(requested.resolve()):
+            parser.error("--json не может указывать в корневую папку archive")
     if args.command == "sync" and not sys.stdin.isatty():
         parser.error("sync требует интерактивный терминал для выбора и подтверждения действий")
     interactive = args.command == "sync" or (
@@ -4330,7 +4349,7 @@ def main() -> int:
         started = datetime.now().astimezone()
         report["started_at"] = started.isoformat(timespec="seconds")
         show_scan_header(started)
-        say(f"Папка — {root}. Проекты в archive исключены.", "muted")
+        say(f"Папка — {root}. Исключена только папка archive в корне.", "muted")
         if args.owner is not None:
             say("Владелец задан через --owner.", "muted")
         elif args.command is None and interactive:

@@ -338,12 +338,12 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(session.missing, {"mine/project": {"main": "a" * 40}})
         refs.assert_called_once_with("mine/project")
 
-    def test_push_verifies_login_and_rejects_url_rewrite(self):
+    def test_push_verifies_login_and_rejects_missing_probe(self):
         sync.configure_owner("mine")
         sync.SSH_ACTIVE = sync.SSHConnection("mine", "github-mine", ("ssh",))
         url = "git@github-mine:mine/project.git"
         with mock.patch.object(sync, "verify_ssh_login") as verify, \
-                mock.patch.object(sync, "git", side_effect=[url, "git@github.com:other/project.git"]):
+                mock.patch.object(sync, "git", side_effect=[url, ""]):
             with self.assertRaises(sync.SyncError):
                 sync.ssh_url("mine/project", Path("repo"), push=True)
             verify.assert_called_once_with(sync.SSH_ACTIVE)
@@ -442,6 +442,59 @@ class OwnerTests(unittest.TestCase):
                 mock.patch.object(sync, "command", side_effect=AssertionError("unexpected push")), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(sync.push_branch(row, branch, branch.local, {}))
+
+
+@unittest.skipUnless(shutil.which("git"), "Нужен Git для локальной проверки адресов")
+class PushAddressTests(unittest.TestCase):
+    identity = "mine/project"
+    url = "git@github.com:mine/project.git"
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        stack.enter_context(mock.patch.dict(sync.os.environ, {
+            "HOME": str(home), "USERPROFILE": str(home), "XDG_CONFIG_HOME": str(home / "config"),
+        }))
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE",
+                                              sync.SSHConnection("mine", "github.com", ("no-ssh-in-tests",))))
+        self.verify = stack.enter_context(mock.patch.object(sync, "verify_ssh_login"))
+        self.repo = home / "repo"
+        self.repo.mkdir()
+        sync.git(self.repo, "init", "--quiet")
+        sync.git(self.repo, "remote", "add", "origin", "https://github.com/mine/project.git")
+
+    def check_address(self):
+        config = self.repo / ".git" / "config"
+        before = config.read_bytes()
+        try:
+            return sync.ssh_url(self.identity, self.repo, push=True)
+        finally:
+            self.assertEqual(config.read_bytes(), before)
+            self.verify.assert_called_once_with(sync.SSH_ACTIVE)
+
+    def test_accepts_explicit_ssh_without_adding_a_remote(self):
+        sync.git(self.repo, "config", "url.git@github.com:other/.pushInsteadOf", "git@github.com:elsewhere/")
+        self.assertEqual(self.check_address(), self.url)
+        self.assertEqual(sync.git(self.repo, "remote"), "origin")
+
+    def test_rejects_push_only_rewrite_even_with_https_origin(self):
+        sync.git(self.repo, "config", "url.git@github.com:other/.pushInsteadOf", "git@github.com:mine/")
+        self.assertEqual(sync.git(self.repo, "ls-remote", "--get-url", self.url), self.url)
+        with self.assertRaisesRegex(sync.SyncError, "pushInsteadOf"):
+            self.check_address()
+
+    def test_rejects_fetch_rewrite(self):
+        sync.git(self.repo, "config", "url.git@github.com:other/.insteadOf", "git@github.com:mine/")
+        with self.assertRaisesRegex(sync.SyncError, "insteadOf"):
+            self.check_address()
+
+    def test_rejects_remote_named_like_the_literal_url(self):
+        sync.git(self.repo, "config", f"remote.{self.url}.url", self.url)
+        sync.git(self.repo, "config", f"remote.{self.url}.pushurl", "git@github.com:other/project.git")
+        with self.assertRaisesRegex(sync.SyncError, "remote"):
+            self.check_address()
 
 
 class InteractionTests(unittest.TestCase):

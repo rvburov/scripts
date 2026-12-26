@@ -827,13 +827,22 @@ def ssh_url(identity: str, path: Path | None = None, *, push: bool = False) -> s
         actual = command(["git", "ls-remote", "--get-url", url]).stdout.strip()
     else:
         actual = git(path, "ls-remote", "--get-url", url)
-        if push:
-            probe = "github-sync-" + RUN_ID
-            outgoing = git(path, "-c", f"remote.{probe}.url={url}", "remote", "get-url", "--push", "--all", probe)
-            if outgoing != url:
-                raise SyncError("Git подменяет SSH-адрес отправки. Проверьте pushInsteadOf.")
     if actual != url:
         raise SyncError("Git подменяет SSH-адрес. Проверьте правила insteadOf.")
+    if push:
+        # remote get-url требует локально записанный remote. remote -v учитывает
+        # и адрес из -c, раскрывая правила Git без записи настроек и подключения.
+        probe = "github-sync-" + RUN_ID
+        listing = git(path, "-c", f"remote.{probe}.url={url}", "remote", "-v")
+        matches = []
+        for line in listing.splitlines():
+            name, _, entry = line.partition("\t")
+            if name == url:
+                raise SyncError("Имя remote совпадает с SSH-адресом. Отправка отменена.")
+            if name == probe:
+                matches.append(entry)
+        if matches != [f"{url} (fetch)", f"{url} (push)"]:
+            raise SyncError("Git не подтвердил единственный SSH-адрес отправки. Проверьте pushInsteadOf.")
     return url
 
 

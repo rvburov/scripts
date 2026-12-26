@@ -2,17 +2,32 @@
 """
 Проверка и осторожная синхронизация проектов одного выбранного GitHub-владельца.
 
-ДВЕ КОМАНДЫ (из папки Projects):
-    python3 github_sync.py check
-    python3 github_sync.py sync
+ЗАПУСК ИЗ ПАПКИ СО СКРИПТОМ
+    python3 github_sync.py
 
-Владелец определяется по Git remote найденных проектов, независимо от имени
-скрипта и названий папок. Если владельцев несколько или remote пока нет,
-добавьте --owner ИМЯ. Явный выбор всегда имеет приоритет, например:
-    python3 github_sync.py check --owner romanburov05
-    python3 github_sync.py sync --owner rvburov
-Один запуск работает только с одним владельцем. Аккаунт gh не переключается
-автоматически. SSH-псевдонимы проверяются через ssh -G без подключения к серверу.
+Скрипт находит владельцев по адресам локальных проектов вне archive и показывает
+сохранённые логины. Выбирайте аккаунт по имени. Enter или 0 — выход.
+Если логина нет, выберите «Добавить аккаунт вручную», введите логин,
+затем выберите «Настроить SSH, сохранить и проверить». Для уже найденного
+логина откройте «Настроить SSH для аккаунта». Можно также выбрать логин сразу,
+чтобы проверить его с текущей конфигурацией OpenSSH.
+
+Затем скрипт покажет полный отчёт по выбранному владельцу и меню действий.
+Пункт 8 повторяет проверку для того же владельца. Время в отчёте местное.
+Чтобы пропустить выбор, укажите владельца явно, например
+    python3 github_sync.py --owner romanburov05
+
+При перенаправлении ввода или вывода запуск без команды даёт только отчёт.
+Если не задан --owner, в этом случае нужен один однозначный владелец по Git remote.
+
+Сохранены и короткие варианты запуска
+    python3 github_sync.py check     только отчёт
+    python3 github_sync.py sync      проверка и меню с краткой сводкой
+
+Для check и sync без --owner владелец также определяется по Git remote.
+При нескольких владельцах задайте --owner. За запуск проверяется один владелец.
+Приоритет имеет GitHub origin. В остальных случаях проверяются другие remote.
+SSH-псевдонимы проверяются через ssh -G без подключения к серверу.
 
 В терминале цвет включается автоматически. Значки рядом с ветками:
     ✓ зелёный   — коммиты совпадают
@@ -24,12 +39,47 @@
 Цвет отключается флагом --no-color или переменной NO_COLOR. При перенаправлении
 вывода в файл и в JSON управляющие коды оформления не добавляются.
 
-Требования: Python 3.10+, Git 2.38+, GitHub CLI (gh); войдите через
-`gh auth login --hostname github.com` как выбранный владелец. Для Git по SSH должен
-работать ваш SSH-ключ; для HTTPS можно настроить `gh auth setup-git`.
-Скрипт не устанавливает программы и не меняет настройки авторизации.
+ПОДКЛЮЧЕНИЕ НА MAC И WINDOWS
+  - Нужны Python 3.10+, Git 2.38+ и OpenSSH. GitHub CLI и токены не нужны.
+    На Windows вместо python3 можно использовать py -3.
+  - Выберите логин. Скрипт использует сохранённые настройки. Если их ещё нет,
+    он попробует подобрать ключ. При ошибке входа в интерактивном режиме
+    выберите «Найти и проверить ключ автоматически» или файл из списка.
+    Поиск ограничен верхним уровнем ~/.ssh и путями из настроек OpenSSH
+    для github-<логин> и github.com. Проверяются до трёх вариантов подключения.
+    Для остальных ключей можно указать Host или путь к файлу без .pub.
+    Например, ~/.ssh/id_ed25519. Вводите только путь, не содержимое файла.
+    При явном выборе файла используется только этот ключ для github.com.
+    На Mac системный OpenSSH может взять его парольную фразу из Связки ключей.
+    Для нестандартного порта и других настроек подключения выберите Host.
+  - Настройки каждого компьютера хранятся в ~/.config/github_sync/_accounts.json.
+    В файле только имена и пути или псевдонимы SSH. Удаление записи из меню
+    не меняет ключи, файл ~/.ssh/config и проекты. Найденные локально логины
+    снова появятся при поиске.
+  - Скрипт проверяет через ssh -T, что GitHub подтвердил выбранный личный логин.
+    При несовпадении или ошибке подключения доступны только локальные данные.
+    При первом подключении сверьте отпечаток сервера GitHub. Если ключ защищён
+    парольной фразой, заранее разблокируйте его в ssh-agent.
+  - Получение и отправка через Git выполняются по SSH даже для origin с HTTPS.
+    При проверке адреса в проектах не меняются. Настройки других программ
+    и обычных команд Git остаются прежними.
 
-CHECK:
+ОХВАТ ПРОВЕРКИ
+  - По умолчанию скрипт также читает открытые данные GitHub по HTTPS без входа,
+    чтобы обнаружить публичные проекты без локальной копии и сверить их ID.
+    Для работы только через SSH, без запросов к API, используйте
+        python3 github_sync.py --ssh-only
+  - SSH не возвращает перечень всех закрытых репозиториев. Копии на диске
+    находятся автоматически. В пункте 4 можно запомнить недостающий адрес
+    в виде владелец/проект или git@github.com:владелец/проект.git без скачивания.
+    Адрес проверяется при следующих запусках. Забыть его можно в пункте 7.
+  - Если каталог недоступен, сверяются только известные адреса. Без сведений
+    об ID и видимости проекта перед отправкой нужны одинаковые адреса получения
+    и отправки и подтверждение вводом владелец/проект. Удаление веток GitHub
+    и обслуживание в пункте 10 требуют открытых метаданных GitHub.
+    Новый репозиторий сначала создайте на GitHub, затем добавьте его в пункте 4.
+
+ПРОВЕРКА
   - При каждом запуске ищет проекты заново. Подходят любые имена и уровни
     вложенности папок, в том числе скрытые каталоги. Обход останавливается
     на корне каждого Git-проекта. Символические ссылки не используются.
@@ -39,17 +89,20 @@ CHECK:
     Переименованные архивные копии и проекты внутри групп в archive по этому
     списку распознать нельзя. Если в архиве есть копия с другим именем,
     пропустите предложение clone. Статус Archived на GitHub учитывается отдельно.
-  - Получает ВСЕ доступные gh репозитории выбранного владельца, включая private и archived,
-    с пагинацией. Недоступный private репозиторий нельзя отличить от удаленного.
+  - При доступном каталоге обрабатывает все страницы репозиториев владельца.
+    Недоступный закрытый репозиторий нельзя отличить от удалённого.
   - Сопоставляет по владелец/имя из remote URL, а не по названию папки.
     Другие владельцы, другие Git-серверы и неоднозначные remotes исключаются.
     Для локальных проектов без remote показывает ветки и незакоммиченные файлы.
-    Для проектов только на GitHub получает список веток без клонирования.
-    Если GitHub недоступен, выводит локальный отчет и отключает синхронизацию.
-  - Для частичных копий и копий с короткой историей сверяет ветки и теги через
-    GitHub API. Если GitHub подтвердил новое имя по ID у выбранного владельца,
-    показывает его вместо повторного предложения clone. Адрес в Git не меняет.
-    Для таких проектов доступна только проверка. Если обе стороны изменились,
+    При наличии каталога также получает список веток проектов без локальной копии.
+  - Для частичных копий и копий с короткой историей сверяет ветки и теги
+    через git ls-remote по SSH. Если истории не хватает, число коммитов
+    и наличие конфликтов могут быть неизвестны.
+    Если GitHub подтвердил новое имя по ID у выбранного владельца,
+    показывает его вместо повторного предложения clone. Проверка адрес не меняет.
+    В пункте 10 для rvburov можно обновить устаревший origin и преобразовать
+    частичные копии в полные. До этого изменение веток таких копий отключено.
+    Если обе стороны изменились,
     а данных для пробного слияния нет, сообщает об этом отдельно.
   - Для обычных копий загружает ветки и теги во временные Git refs. Рабочие файлы,
     локальные ветки и обычные remote-tracking refs не меняет. После проверки
@@ -61,16 +114,21 @@ CHECK:
     При расхождении историй git merge-tree проверяет текстовые конфликты
     без изменения рабочего дерева. Чистый merge не доказывает корректность кода.
   - Незакоммиченные правки видны в итоговой сводке даже при совпадении коммитов.
-    В sync состояние рабочих файлов перечитывается при открытии отчёта и
+    В меню состояние рабочих файлов перечитывается при открытии отчёта и
     возвращении в главное меню, без обращения к GitHub. После внешнего коммита
     или переключения ветки сравнение помечается устаревшим до пункта 8.
   - Теги сравнивает, но автоматически не синхронизирует.
 
-SYNC
-  Сначала выполняется проверка. Откроется меню, без автоматических обновлений.
-  Выберите номер. Enter или 0 в меню — назад, в главном меню — выход.
-  В списках длиннее 9 пунктов используйте > и < для страниц, /текст для
+МЕНЮ
+  Открывается после проверки, без автоматических обновлений.
+  Введите номер или выберите пункт стрелками ↑ ↓ и нажмите Enter.
+  В тексте ← → перемещают курсор. Enter без выбора или 0 — назад или выход.
+  В списках со страницами используйте > и < для перехода, /текст для
   поиска, / для сброса. Для подтверждения введите «да», для отмены — Enter.
+
+  Вверху показаны отставание текущих веток, причины пропусков и файлы
+  вне коммитов. Один проект может попасть в обе группы. Новые файлы
+  без отслеживания тоже входят в число локальных правок.
 
   1. Обновление с GitHub. Сначала просмотрите план. Выберите все проекты
      из плана или укажите номера и диапазоны, например 1-5 или 4-7,9.
@@ -80,7 +138,11 @@ SYNC
      файлов из входящих коммитов, включая удаления, применяются локально.
      Никаких отправок, клонирования, удаления веток или выбора версии конфликта.
      Если состояние изменится, конкретная операция может быть пропущена.
-  2. Выбор проекта. Просмотр истории, различий и отчёта, открытие папки
+  2. Выбор проекта. Первыми идут проекты с локальными правками, затем
+     с отличиями в текущей ветке. Выберите «Локальные правки», чтобы увидеть
+     список файлов, изменения в индексе и в рабочей папке. Можно открыть
+     сравнение коммитов на GitHub даже для частичной копии.
+     Просмотр истории, различий и отчёта, открытие папки
      или страницы GitHub, работа с текущей веткой, тегами и режимом проверки.
      Можно скачать отсутствующий тег. Перезапись и отправка тегов запрещены.
   3. Ветки. Выберите проект и ветку. Доступные действия зависят от состояния.
@@ -89,14 +151,14 @@ SYNC
      лишь после проверки, что все её коммиты уже в основной ветке на той же
      стороне. Основная, текущая и занятые в других worktree ветки защищены.
      Удаление на GitHub защищено проверкой ожидаемого SHA (--force-with-lease).
-  4. Проекты без пары. Для репозитория GitHub можно указать существующую
-     папку с подходящим remote (сначала только проверка) или подтвердить clone
-     в свободную папку. Для проекта без remote можно добавить origin или создать
-     пустой приватный репозиторий выбранного владельца. В обычной папке можно включить Git.
-     Ни одно из этих действий не публикует файлы и не делает первый коммит.
+  4. Проекты без пары. Можно запомнить SSH-адрес, указать существующую
+     копию в другой папке для проверки либо подтвердить скачивание в свободную
+     папку. Для проекта без remote можно добавить origin существующего
+     репозитория. В обычной папке можно включить Git. Ни одно из этих действий
+     не публикует файлы и не делает первый коммит.
      Пропуск действует один раз. Исключить проект можно до отмены в пункте 7.
      В конце списка есть действие для скачивания нескольких репозиториев.
-  5. Подробный отчёт по уже выполненной проверке.
+  5. Показать отчёт по последней проверке без нового запроса к GitHub.
   6. Расхождения и конфликты. Слияния готовятся в отдельной рабочей копии
      в Git-каталоге проекта (github-sync-worktrees). Для каждого конфликтного
      файла можно выбрать версию, исправить его вручную там или отложить.
@@ -105,15 +167,42 @@ SYNC
      Рабочие копии слияния сохраняются, их пути печатаются в терминале.
      Незавершённые операции в основной рабочей папке нужно завершить вручную.
   7. Отмена сохранённых настроек. Файл ~/.config/github_sync/<владелец>.json
-     создаётся при первом сохранении выбора. Действует и для check, и для sync,
+     создаётся при первом сохранении выбора. Действует во всех режимах,
      в том числе при указании --root. Скрытые ветки остаются в отчёте.
-  8. Полная повторная проверка. После изменения веток обновляется информация
-     по этому проекту, после изменения состава проектов или настроек — по всем.
+  8. Заново прочитать настройки, проверить все проекты и показать полный отчёт.
+     После отчёта снова откроется главное меню.
   9. Скачать несколько проектов с GitHub. В отдельном плане выберите номера
      и диапазоны, например 1-5 или 4-7,9, затем подтвердите выбранные папки
      один раз. Занятые пути, исключённые проекты и режим «только проверка»
      пропускаются. Ошибка одного скачивания не отменяет остальные. Частично
      созданные папки автоматически не удаляются. После пакета идёт проверка.
+
+  10. Обслуживание локальных репозиториев rvburov. Выберите действие
+      1 — обновить устаревшие адреса origin после переименования на GitHub.
+      2 — преобразовать частичные копии в полные с резервированием.
+      3 — выполнить нужные действия из обоих списков. Проект показывается один раз.
+      Выберите номер (2), несколько номеров (1,3), диапазон (1-4), сочетание
+      (1-3,5) или «все». Повторы не учитываются. Enter или 0 — назад.
+      В пункте 2 главного меню обслуживание доступно для открытого проекта.
+      Сверьте проекты, адреса и пути к резервам. Одно «да» подтверждает весь
+      показанный план. Enter отменяет его. Ошибка в одном проекте не отменяет
+      остальные. Если запрошены оба изменения для проекта, они записываются
+      вместе после проверки резерва и получения недостающих объектов.
+
+      Имя на GitHub сверяется по ID у того же владельца. Сохраняются протокол
+      и псевдоним хоста. Отдельный адрес отправки допустим только для того же
+      проекта и показывается в плане. Имя папки и пути worktree не меняются.
+      При обновлении только origin резерв всей папки не создаётся.
+
+      Перед преобразованием каждой частичной копии создаётся проверенный
+      резерв всей папки, включая .git, неотслеживаемые и игнорируемые файлы,
+      в ~/GitHubSync-Backups/rvburov/. Резерв может содержать секреты.
+      Не публикуйте его и не запускайте Git из копии. Для восстановления
+      сначала сравните нужные файлы с оригиналом. Закройте приложения, которые
+      меняют файлы проекта. Потребуется место для копии и истории. Символические
+      ссылки сохраняются как ссылки. Скрипт догружает объекты локальной истории,
+      проверяет полноту и целостность Git. Полученные объекты могут остаться
+      в базе при ошибке. Рабочие файлы, ветки и теги не обновляются.
 
   Перед изменением существующей ветки сохраняется локальный резервный ref.
   Список копий     git for-each-ref refs/github-sync-backups/
@@ -123,21 +212,23 @@ SYNC
   запуститься CI/CD. Удаление ветки — отдельное действие в пункте 3.
   Правки вне коммитов, незавершённые операции, detached HEAD, submodules,
   LFS, shallow/sparse/partial clone и неоднозначная привязка блокируют
-  обновления веток. Скрипт не делает reset, rebase или stash, не меняет
-  существующий remote и не удаляет проекты. При clone автозагрузка LFS
+  обновления веток. Скрипт не делает reset, rebase или stash и не удаляет
+  проекты. Замена адреса origin требует подтверждения плана. При clone автозагрузка LFS
   отключена. Вместо больших файлов могут остаться указатели.
 
 
-Опции обеих команд:
-    --owner ИМЯ              владелец GitHub; без параметра — из Git remote
+ОПЦИИ
+    --owner ИМЯ              владелец GitHub для этого запуска
+    --ssh-only               только известные адреса по SSH, без API GitHub
+    --git-only               прежнее имя флага --ssh-only
     --root /путь/к/проектам    по умолчанию каталог этого .py
     --depth N                ограничить глубину поиска (по умолчанию без лимита)
-    --timeout 120            таймаут отдельной команды, секунд
-    --json /путь/report.json  исходный снимок проверки и результаты действий sync
+    --timeout 120            таймаут команды в секундах, для прямого API до 20 секунд
+    --json /путь/report.json  исходный снимок проверки и результаты действий
 
 Коды выхода    0 — проверка завершена, 1 — неполные данные или ошибка,
 2 — ошибка запуска, 130 — прерывание. Пропуск по выбору и различия допустимы.
-Успешное завершение sync не означает, что все проекты совпадают.
+Успешное завершение работы не означает, что все проекты совпадают.
 Не запускайте параллельно с редактированием/другим Git-процессом: проверки SHA
 снижают риск гонки, но блокировки редакторов и сторонних процессов нет.
 """
@@ -148,6 +239,8 @@ from collections import Counter
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+import hashlib
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -159,16 +252,22 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 import uuid
 import webbrowser
 
+CONFIG_DIR = Path.home() / ".config" / "github_sync"
+ACCOUNTS_PATH = CONFIG_DIR / "_accounts.json"  # Имя с _ не совпадёт с логином GitHub.
 OWNER = ""  # Выбирается в main до загрузки настроек и обращения к GitHub.
 ARCHIVE = "archive"
 RUN_ID = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
 FETCH_PREFIX = f"refs/github-sync/{RUN_ID}"
 TIMEOUT = 120
 NO_COLOR = False
+API_MODE = "git"  # Дополнительно можно читать открытый каталог GitHub без авторизации.
+SSH_ACTIVE: SSHConnection | None = None
 STYLES = {
     "title": "1", "muted": "2", "ok": "32", "local": "36",
     "incoming": "33", "warning": "33", "error": "1;31", "question": "1;36",
@@ -180,7 +279,7 @@ class SyncError(Exception):
 
 
 def clean_text(value: str) -> str:
-    """Не выводим терминальные escape-коды и credentials из ошибок Git/gh."""
+    """Удаляем управляющие последовательности и секреты из сообщений об ошибках."""
     value = re.sub(r"https?://[^\s/@]+(?::[^\s/@]*)?@", "https://***@", value)
     value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b", "***", value)
     return "".join(c if c in "\n\t" or c.isprintable() else "?" for c in value)
@@ -199,6 +298,10 @@ def say(value: str = "", style: str = "", *, prefix: str = "") -> None:
     print(clean_text(prefix) + text, flush=True)
 
 
+def show_scan_header(started: datetime) -> None:
+    say(f"\nGitHub / {OWNER}    {started:%d.%m.%Y  %H:%M:%S}", "title")
+
+
 def section(title: str) -> None:
     width = min(shutil.get_terminal_size().columns, 78)
     rule = "─" * max(0, width - len(title) - 2)
@@ -215,8 +318,19 @@ def show_names(label: str, names: list[str], style: str = "muted") -> None:
     wrapped(f"{label} — {', '.join(names)}", style)
 
 
-def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess:
+def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,),
+            *, input_text: str | None = None, timeout: int | None = None) -> subprocess.CompletedProcess:
+    limit = min(TIMEOUT, timeout) if timeout is not None else TIMEOUT
     env = os.environ.copy()
+    # Не передаём старые данные авторизации GitHub дочерним процессам.
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_SYNC_TOKEN", "GIT_SSH", "GIT_SSH_COMMAND"):
+        env.pop(key, None)
+    env.update({"GCM_INTERACTIVE": "never", "GCM_GUI_PROMPT": "0"})
+    env["GIT_ALLOW_PROTOCOL"] = ""
+    if SSH_ACTIVE is not None and SSH_ACTIVE.owner == OWNER:
+        env["GIT_SSH_COMMAND"] = shlex.join(SSH_ACTIVE.argv)
+        env["GIT_SSH_VARIANT"] = "ssh"
+        env["GIT_ALLOW_PROTOCOL"] = "ssh"
     # Внешние Git-переменные не должны перенаправить -C в другую базу/индекс.
     for key in list(env):
         if key.startswith(("GIT_CONFIG_", "GIT_TRACE")) or key in {
@@ -225,7 +339,8 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
             "GIT_SHALLOW_FILE", "GIT_REPLACE_REF_BASE",
         }:
             env.pop(key, None)
-    env.update({"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "LC_ALL": "C",
+    env.update({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
+                "GIT_ASKPASS": "", "SSH_ASKPASS": "",
                 "GIT_OPTIONAL_LOCKS": "0",
                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
                 "GIT_LFS_SKIP_SMUDGE": "1", "GIT_LFS_SKIP_PUSH": "1"})
@@ -235,14 +350,16 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
     if path is not None and args[0] in {
         "status", "stash", "ls-files", "for-each-ref", "rev-parse", "symbolic-ref",
         "rev-list", "merge-base", "merge-tree", "ls-tree", "grep", "cat-file",
-        "log", "diff", "show", "tag",
+        "log", "diff", "show", "tag", "fsck",
     }:
         env["GIT_ALLOW_PROTOCOL"] = ""
     argv = (["git", "-C", str(path), "-c", "submodule.recurse=false"] + args) if path is not None else args
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=TIMEOUT, stdin=subprocess.DEVNULL, start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=limit,
+                                input=input_text, stdin=subprocess.DEVNULL if input_text is None else None,
+                                start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
-        raise SyncError(f"Таймаут {TIMEOUT} с: {args[0]}; проверьте состояние перед повтором") from exc
+        raise SyncError(f"Таймаут {limit} с — {args[0]}. Проверьте состояние перед повтором.") from exc
     except OSError as exc:
         raise SyncError(f"Не удалось запустить {args[0]}: {exc}") from exc
     if result.returncode not in ok:
@@ -259,39 +376,79 @@ def config(path: Path, key: str) -> str:
     return command(["config", "--get", key], path, (0, 1)).stdout.strip()
 
 
+class GitHubRedirect(HTTPRedirectHandler):
+    """Разрешать перенаправления только внутри открытого API GitHub по HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urlsplit(newurl)
+        if target.scheme != "https" or target.netloc != "api.github.com" or req.get_method() != "GET":
+            raise SyncError("GitHub API перенаправил запрос за пределы разрешённого адреса.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def direct_api(endpoint: str, pages: bool = False):
+    """Только чтение через HTTPS. Ссылки пагинации не определяют хост или путь."""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "github-sync-python",
+               "X-GitHub-Api-Version": "2026-03-10"}
+    opener = build_opener(GitHubRedirect())
+    url = "https://api.github.com/" + endpoint.lstrip("/")
+    result = []
+    page = 1
+    while True:
+        suffix = (("&" if "?" in url else "?") + f"page={page}") if page > 1 else ""
+        try:
+            with opener.open(Request(url + suffix, headers=headers), timeout=min(TIMEOUT, 20)) as response:
+                data = json.load(response)
+                links = response.headers.get("Link", "")
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            reason = {401: "нужна авторизация", 403: "недостаточно прав или исчерпан лимит",
+                      404: "нет доступа или адрес не найден", 429: "достигнут лимит запросов"}
+            raise SyncError(f"GitHub API — {reason.get(status, 'ошибка запроса')} (HTTP {status}).") from None
+        except (URLError, OSError, HTTPException, ValueError):
+            raise SyncError("Не удалось получить ответ GitHub API. Проверьте сеть и доступ к api.github.com.") from None
+        if not pages:
+            if not isinstance(data, dict):
+                raise SyncError("GitHub API вернул неожиданный ответ.")
+            return data
+        if not isinstance(data, list):
+            raise SyncError("GitHub API вернул некорректную страницу списка.")
+        result.extend(data)
+        if 'rel="next"' not in links:
+            return result
+        if not data or page >= 10000:
+            raise SyncError("Не удалось полностью прочитать список GitHub.")
+        page += 1
+
+
 def api(endpoint: str, pages: bool = False):
-    args = ["gh", "api", "--hostname", "github.com", endpoint]
-    if pages:
-        args += ["--paginate", "--slurp"]
+    if API_MODE != "public":
+        raise SyncError("Открытый каталог отключён.")
+    return direct_api(endpoint, pages)
+
+
+def github_host_options(host: str) -> list[tuple[str, str]]:
+    """Проверяем SSH-псевдоним локально и сохраняем повторяющиеся IdentityFile."""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        return []
     try:
-        value = json.loads(command(args).stdout)
-    except ValueError as exc:
-        raise SyncError("GitHub вернул некорректный JSON") from exc
-    if pages:
-        if not isinstance(value, list) or not all(isinstance(page, list) for page in value):
-            raise SyncError("Не удалось прочитать все страницы ответа GitHub")
-        return [item for page in value for item in page]
-    return value
+        output = command([ssh_executable() or "ssh", "-G", "-o", "CanonicalizeHostname=no",
+                          "-l", "git", "--", host], timeout=3).stdout
+    except SyncError:
+        return []
+    options = [(p[0].lower(), p[1].strip()) for line in output.splitlines()
+               if len(p := line.split(None, 1)) == 2]
+    values = dict(options)
+    hostname, port = values.get("hostname", "").lower(), values.get("port", "22")
+    if (hostname == "github.com" and port in {"22", "443"}
+            or hostname == "ssh.github.com" and port == "443"):
+        return options
+    return []
 
 
 def ssh_github_host(host: str) -> bool:
-    """Проверить SSH-псевдоним по эффективному HostName без сетевого подключения."""
-    if host.lower() == "github.com":
-        return True
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
-        return False
-    try:
-        output = command(["ssh", "-G", "-o", "CanonicalizeHostname=no", "--", host]).stdout
-    except SyncError:
-        return False
-    values = {}
-    for line in output.splitlines():
-        pair = line.split(None, 1)
-        if len(pair) == 2:
-            values[pair[0].lower()] = pair[1].strip().lower()
-    hostname, port = values.get("hostname"), values.get("port", "22")
-    return (hostname == "github.com" and port in {"22", "443"}
-            or hostname == "ssh.github.com" and port == "443")
+    return host.lower() == "github.com" or bool(github_host_options(host))
 
 
 def github_id(url: str) -> str | None:
@@ -326,37 +483,56 @@ def github_id(url: str) -> str | None:
     return path.lower()
 
 
+def owner_name(value: str) -> str:
+    name = value.strip().lower()
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?", name) or "--" in name:
+        raise SyncError("Укажите логин или название организации GitHub без @, пробелов и адреса сайта.")
+    return name
+
+
 def configure_owner(owner: str) -> None:
-    global OWNER, SETTINGS_PATH
-    owner = owner.strip().lower()
-    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?", owner):
-        raise SyncError("Некорректный --owner: укажите имя владельца GitHub, например romanburov05.")
-    OWNER = owner
-    SETTINGS_PATH = Path.home() / ".config" / "github_sync" / f"{OWNER}.json"
+    global OWNER, SETTINGS_PATH, API_MODE, SSH_ACTIVE
+    OWNER = owner_name(owner)
+    API_MODE, SSH_ACTIVE = "git", None
+    SETTINGS_PATH = CONFIG_DIR / f"{OWNER}.json"
 
 
-def detect_owner(root: Path, max_depth: int | None = None) -> str:
-    """Определить единственного владельца из remote, не используя названия папок."""
+def project_remotes(path: Path, remotes: list[str]) -> dict[str, str]:
+    """Один и тот же выбор адресов для поиска владельцев и проверки их проектов."""
+    result = {}
+    # GitHub origin имеет приоритет. Если он ведёт на другой сервис, ищем GitHub среди остальных.
+    for remote in sorted(remotes, key=lambda name: name != "origin"):
+        if not remote or remote.startswith("-") or not remote.isprintable():
+            continue
+        urls = remote_urls(path, remote)
+        if len(urls) != 1:
+            if remote == "origin":
+                raise SyncError("У origin нет единственного адреса. Проверьте настройки Git.")
+            continue
+        if identity := github_id(urls[0]):
+            result[remote] = identity
+            if remote == "origin":
+                break
+    return result
+
+
+def local_owners(root: Path, max_depth: int | None) -> tuple[set[str], list[str]]:
     paths, notices, _ = discover(root, max_depth)
-    if notices:
-        raise SyncError("Поиск проектов неполный. Укажите --owner ИМЯ. " + notices[0])
     owners: set[str] = set()
     for path in paths:
         try:
-            remotes = git(path, "remote").splitlines()
-            identities: dict[str, set[str]] = {}
-            # Однозначный origin имеет приоритет над сторонними upstream.
-            if "origin" in remotes:
-                identities["origin"] = {identity for url in remote_urls(path, "origin")
-                                        if (identity := github_id(url))}
-            if identities.get("origin"):
-                selected = identities["origin"]
-            else:
-                selected = {identity for remote in remotes if remote != "origin"
-                            for url in remote_urls(path, remote) if (identity := github_id(url))}
-            owners.update(identity.split("/", 1)[0] for identity in selected)
-        except SyncError as exc:
-            raise SyncError(f"Не удалось определить владельца для {path}. Укажите --owner ИМЯ. {exc}") from exc
+            addresses = project_remotes(path, git(path, "remote").splitlines())
+            for identity in addresses.values():
+                owners.add(owner_name(identity.split("/", 1)[0]))
+        except (SyncError, OSError) as exc:
+            notices.append(f"Не удалось определить владельца для {path}. {exc}")
+    return owners, notices
+
+
+def detect_owner(root: Path, max_depth: int | None = None) -> str:
+    owners, notices = local_owners(root, max_depth)
+    if notices:
+        raise SyncError("Поиск проектов неполный. Укажите --owner ИМЯ. " + notices[0])
     if not owners:
         raise SyncError("Не удалось определить владельца по Git remote. Укажите --owner ИМЯ.")
     if len(owners) != 1:
@@ -374,16 +550,303 @@ def scoped_id(value: str | None) -> bool:
 
 
 def inventory() -> dict[str, dict]:
-    login = api("user")["login"]
-    if login.lower() != OWNER:
-        raise SyncError(f"gh авторизован как {login}, требуется {OWNER}. Переключите аккаунт: gh auth switch --hostname github.com --user {OWNER}")
-    rows = api("user/repos?affiliation=owner&per_page=100", pages=True)
+    rows = api(f"users/{OWNER}/repos?type=owner&per_page=100", pages=True)
     repos = {}
     for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("full_name"), str):
+            raise SyncError("GitHub вернул неполные данные каталога.")
         full = row["full_name"].lower()
         if scoped_id(full):
             repos[full] = row
     return repos
+
+
+@dataclass(frozen=True)
+class SSHConnection:
+    owner: str
+    host: str
+    argv: tuple[str, ...]
+
+
+def ssh_executable() -> str | None:
+    if sys.platform == "darwin" and Path("/usr/bin/ssh").is_file():
+        return "/usr/bin/ssh"  # Системный клиент Apple умеет обращаться к Связке ключей.
+    exe = shutil.which("ssh")
+    if exe or os.name != "nt":
+        return exe
+    # У Git for Windows ssh.exe бывает установлен вне PATH.
+    git_exe = shutil.which("git")
+    if git_exe:
+        bundled = Path(git_exe).resolve().parent.parent / "usr" / "bin" / "ssh.exe"
+        if bundled.is_file():
+            return str(bundled)
+    return None
+
+
+class SSHKeyError(SyncError):
+    """Эту ошибку можно исправить выбором другого ключа для того же аккаунта."""
+
+
+def ssh_failure(code: int, reply: str, connection: SSHConnection) -> SyncError:
+    """Не выводим весь stderr, произвольные баннеры и данные конфигурации SSH."""
+    detail = reply.casefold()
+    prefix = f"SSH, код {code}. "
+    if "host identification has changed" in detail:
+        return SyncError(prefix + "Изменился ключ сервера. Остановитесь и сверьте отпечаток с данными GitHub.")
+    if "host key verification failed" in detail or "host key is known" in detail:
+        return SyncError(prefix + "Ключ сервера GitHub не подтверждён. Сверьте отпечаток перед первым входом. "
+                         "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints")
+    if "could not resolve hostname" in detail or "name resolution" in detail:
+        return SyncError(prefix + "Не удалось определить адрес GitHub. Проверьте сеть и DNS.")
+    if any(error in detail for error in ("timed out", "connection refused", "connection closed",
+                                         "connection reset", "network is unreachable", "no route to host")):
+        return SyncError(prefix + "Соединение с GitHub прервано или заблокировано. Проверьте сеть и порт SSH.")
+    if "bad permissions" in detail or "unprotected private key" in detail:
+        return SSHKeyError(prefix + "OpenSSH отклонил права доступа к файлу ключа. Доступ должен быть только у владельца.")
+    if "invalid format" in detail or "error in libcrypto" in detail:
+        return SSHKeyError(prefix + "OpenSSH не смог прочитать формат ключа. Проверьте выбранный файл.")
+    if "agent refused" in detail or "signing failed" in detail:
+        reason = "Агент SSH не смог подписать запрос. Разблокируйте ключ и повторите проверку."
+    elif "permission denied (publickey" in detail or "passphrase" in detail:
+        reason = "Отказ в доступе по ключу (publickey). Ключ может быть заблокирован или не добавлен в GitHub."
+    elif "too many authentication failures" in detail:
+        return SSHKeyError(prefix + "Сервер отклонил несколько ключей. Выберите один файл из найденных.")
+    elif code in (0, 1):
+        return SyncError(prefix + "Ответ получен, но GitHub не подтвердил личный логин. Проверьте тип ключа.")
+    else:
+        # Показываем только тип ошибки клиента, не его полный вывод.
+        types = ("bad configuration option", "no matching host key type", "no matching key exchange",
+                 "no such identity", "kex_exchange_identification", "broken pipe", "operation not permitted")
+        kind = next((s for s in types if s in detail), "нет подтверждения входа")
+        return SyncError(prefix + f"{kind}. Проверьте настройки OpenSSH для {connection.host}.")
+    if "-i" in connection.argv:
+        key = connection.argv[connection.argv.index("-i") + 1]
+        if sys.platform == "darwin":
+            reason += f" Если у ключа есть парольная фраза, в Терминале выполните ssh-add {shlex.quote(key)}"
+        elif os.name == "nt":
+            reason += f' Для разблокировки в PowerShell выполните ssh-add "{key}"'
+        else:
+            reason += f" Для разблокировки выполните ssh-add {shlex.quote(key)}"
+    return SSHKeyError(prefix + reason)
+
+
+def connect_ssh(owner: str, profile: dict) -> SSHConnection:
+    """По тому же маршруту, что у Git, проверяем ответ GitHub до обращения к проектам."""
+    owner = owner_name(owner)
+    exe = ssh_executable()
+    if not exe:
+        raise SyncError("OpenSSH не найден. Проверьте наличие ssh в PATH.")
+    if not isinstance(profile, dict) or set(profile) - {"host", "key"}:
+        raise SyncError("Проверьте настройки SSH выбранного владельца.")
+    key = profile.get("key", "")
+    host = profile.get("host", "github.com")
+    if not isinstance(key, str) or not isinstance(host, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", host):
+        raise SyncError("Некорректный путь к ключу или псевдоним SSH.")
+    args = [Path(exe).as_posix(), "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no", "-o", "PreferredAuthentications=publickey",
+            "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ControlPath=none",
+            "-o", "PermitLocalCommand=no", "-o", "ConnectTimeout=15"]
+    if key:
+        if host != "github.com" or not key.isprintable() or "%" in key or "\x00" in key:
+            raise SyncError("Для пути к ключу используйте github.com. Для других адресов выберите SSH-псевдоним.")
+        path = Path(key).expanduser()
+        if (not path.is_absolute() or path.suffix.lower() == ".pub" or in_archive(path)
+                or in_archive(path.resolve()) or not path.is_file()):
+            raise SSHKeyError("Нужен путь к существующему закрытому ключу вне archive, без .pub.")
+        # Не добавляем к выбранному ключу остальные IdentityFile из конфигурации OpenSSH.
+        args += ["-F", "none", "-i", path.as_posix(), "-o", "IdentitiesOnly=yes"]
+        if sys.platform == "darwin":
+            # -F none также отключает UseKeychain из ~/.ssh/config. Возвращаем его только для этого файла.
+            args += ["-o", "UseKeychain=yes"]
+    elif not profile:
+        candidate = f"github-{owner}"
+        if ssh_github_host(candidate):
+            host = candidate
+    connection = SSHConnection(owner, host, tuple(args))
+    verify_ssh_login(connection)
+    return connection
+
+
+def verify_ssh_login(connection: SSHConnection) -> None:
+    # Один и тот же набор аргументов применяется для проверки и при работе Git.
+    args, owner = connection.argv, connection.owner
+    destination = f"git@{connection.host}"
+    options = command([*args, "-G", "--", destination], timeout=5).stdout
+    values = {p[0].lower(): p[1].strip().lower() for line in options.splitlines()
+              if len(p := line.split(None, 1)) == 2}
+    if (values.get("user") != "git" or
+            (values.get("hostname"), values.get("port")) not in
+            {("github.com", "22"), ("github.com", "443"), ("ssh.github.com", "443")}):
+        raise SyncError("Этот адрес SSH не подтверждён как GitHub. Проверьте HostName, User и Port.")
+    result = command([*args, "-T", "--", destination], ok=(0, 1, 255), timeout=18)
+    reply = result.stdout + "\n" + result.stderr
+    hello = re.search(r"^Hi ([a-zA-Z0-9-]+)! You've successfully authenticated,", reply, re.MULTILINE)
+    if result.returncode not in (0, 1) or not hello:
+        raise ssh_failure(result.returncode, reply, connection)
+    if hello[1].lower() != owner:
+        raise SSHKeyError(f"Ключ принадлежит {hello[1]}, выбран {owner}. Проекты не запрашивались.")
+
+
+def ssh_label(profile: dict) -> str:
+    return profile.get("key") or profile.get("host") or "настройки OpenSSH"
+
+
+def ssh_choices(owner: str, profiles: dict[str, dict]) -> tuple[list[dict], list[dict]]:
+    """Сначала связанные с логином адреса, затем ключи GitHub. Содержимое ключей не читаем."""
+    owner = owner_name(owner)
+    home = Path.home()
+    folder = home / ".ssh"
+    preferred: list[dict] = []
+    files: list[dict] = []
+    used = set()
+
+    def key_path(value: str) -> Path | None:
+        if not value or not value.isprintable() or "%" in value:
+            return None
+        try:
+            path = Path(value).expanduser()
+            if (not path.is_absolute() or path.name.startswith(".") or path.suffix.lower() in
+                    {".pub", ".bak", ".old", ".txt", ".json", ".conf", ".log", ".tmp", ".swp"}
+                    or path.name.lower().startswith(("config", "known_hosts", "authorized_keys"))
+                    or in_archive(path) or path.is_symlink() or in_archive(path.resolve()) or not path.is_file()):
+                return None
+            return path.resolve()
+        except (OSError, ValueError, RuntimeError):
+            return None
+
+    for login, profile in profiles.items():
+        if login != owner and (path := key_path(profile.get("key", ""))):
+            used.add(path)
+    current = profiles.get(owner, {})
+    candidates: dict[Path, int] = {}
+
+    def consider(path: Path, rank: int) -> None:
+        if path not in used:
+            candidates[path] = min(rank, candidates.get(path, rank))
+
+    if path := key_path(current.get("key", "")):
+        consider(path, 0)
+    if current.get("host"):
+        preferred.append(current)
+    # -G выводит итоговые настройки, в том числе пути вне ~/.ssh. К серверу не подключаемся.
+    for host in (f"github-{owner}", "github.com"):
+        options = github_host_options(host)
+        if not options:
+            continue
+        if host != "github.com" and {"host": host} not in preferred:
+            preferred.append({"host": host})
+        for field, value in options:
+            if field == "identityfile" and (path := key_path(value)):
+                consider(path, 1 if host != "github.com" else 3)
+    try:
+        if not folder.is_symlink() and not in_archive(folder.resolve()):
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    name = entry.name.lower()
+                    if name.endswith(".pub") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    account = owner in re.split(r"[._]+", name) or name == f"github-{owner}"
+                    github = name in {"github", "github_key", "id_github", "github_ed25519", "id_ed25519_github"}
+                    standard = name in {"id_ed25519", "id_rsa", "id_ecdsa", "id_ed25519_sk", "id_ecdsa_sk"}
+                    if not (github or standard or name.startswith("github") or Path(entry.path + ".pub").is_file()):
+                        continue
+                    if path := key_path(entry.path):
+                        # Произвольные пары *.pub могут быть от других серверов. Их выбирают только вручную.
+                        consider(path, 1 if account else 2 if github else 4 if standard else 5)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        say("  Не удалось просмотреть ~/.ssh. Доступны пути из настроек OpenSSH.", "warning")
+
+    for path, rank in sorted(candidates.items(), key=lambda item: (item[1], str(item[0]).casefold())):
+        value = "~/" + path.relative_to(home).as_posix() if path.is_relative_to(home) else str(path)
+        profile = {"key": value}
+        files.append(profile)
+        if rank < 5:
+            if rank == 0:
+                preferred.insert(0, profile)
+            else:
+                preferred.append(profile)
+    if {"host": "github.com"} not in preferred:
+        preferred.append({"host": "github.com"})
+    return preferred, files
+
+
+def auto_ssh(owner: str, profiles: dict[str, dict]) -> tuple[dict, SSHConnection]:
+    """Проверка ограничена тремя вариантами. Ошибка сервера или сети останавливает поиск."""
+    choices, _ = ssh_choices(owner, profiles)
+    for profile in choices[:3]:
+        say(f"  Проверяю SSH для {owner} — {ssh_label(profile)}…", "muted")
+        try:
+            return profile, connect_ssh(owner, profile)
+        except SSHKeyError as exc:
+            say(f"  • {exc}", "warning")
+    raise SyncError("Подходящий ключ не подтверждён. Выберите файл из найденных или проверьте ssh-agent.")
+
+
+def start_ssh(*, interactive: bool = False) -> str:
+    global SSH_ACTIVE
+    SSH_ACTIVE = None
+    try:
+        profiles = account_data()[1]
+        # Сохранённый ключ не подменяем без явного выбора. Для нового логина ищем автоматически.
+        if OWNER in profiles:
+            profile = profiles[OWNER]
+            say(f"  SSH для {OWNER} — {ssh_label(profile)}", "muted")
+            SSH_ACTIVE = connect_ssh(OWNER, profile)
+        else:
+            _, SSH_ACTIVE = auto_ssh(OWNER, profiles)
+    except (SyncError, OSError, RuntimeError) as exc:
+        message = f"SSH для {OWNER} недоступен. {exc}"
+        if interactive:
+            say(f"  ! {message}", "error")
+            try:
+                SSH_ACTIVE = configure_ssh(OWNER, back="Продолжить только локально")
+            except (SyncError, OSError) as error:
+                return f"{message} {error}"
+        if SSH_ACTIVE is None:
+            return f"{message} Выберите «Настроить SSH для аккаунта» при запуске."
+    say(f"  ✓ SSH — GitHub подтвердил логин {OWNER} через {SSH_ACTIVE.host}.", "ok")
+    return ""
+
+
+def github_url(identity: str) -> str:
+    if SSH_ACTIVE is None or SSH_ACTIVE.owner != OWNER or not scoped_id(identity):
+        raise SyncError("Нет подтверждённого SSH-подключения для этого владельца.")
+    return f"git@{SSH_ACTIVE.host}:{identity}.git"
+
+
+def ssh_url(identity: str, path: Path | None = None, *, push: bool = False) -> str:
+    """Проверяем Git-подстановки и используем явный SSH-адрес без смены origin."""
+    url = github_url(identity)
+    if push:
+        if path is None or SSH_ACTIVE is None:
+            raise SyncError("Отправка требует проверки SSH в выбранном проекте.")
+        verify_ssh_login(SSH_ACTIVE)
+    if path is None:
+        actual = command(["git", "ls-remote", "--get-url", url]).stdout.strip()
+    else:
+        actual = git(path, "ls-remote", "--get-url", url)
+        if push:
+            probe = "github-sync-" + RUN_ID
+            outgoing = git(path, "-c", f"remote.{probe}.url={url}", "remote", "get-url", "--push", "--all", probe)
+            if outgoing != url:
+                raise SyncError("Git подменяет SSH-адрес отправки. Проверьте pushInsteadOf.")
+    if actual != url:
+        raise SyncError("Git подменяет SSH-адрес. Проверьте правила insteadOf.")
+    return url
+
+
+def open_catalog(force_git: bool) -> tuple[dict[str, dict], str]:
+    global API_MODE
+    API_MODE = "git" if force_git else "public"
+    if force_git:
+        return {}, "Включён режим только SSH."
+    try:
+        return inventory(), ""
+    except SyncError as exc:
+        API_MODE = "git"
+        return {}, f"Открытый каталог недоступен. {exc}"
 
 
 def in_archive(path: Path) -> bool:
@@ -464,25 +927,18 @@ def remote_urls(path: Path, remote: str, push: bool = False) -> list[str]:
 
 
 def select_remote(path: Path, remotes: list[str]) -> tuple[str, str, list[str]]:
-    candidates: dict[str, str] = {}
     if not remotes:
         return "", "", ["Нет remote. Связь с GitHub не установлена."]
-    for remote in remotes:
-        urls = remote_urls(path, remote)
-        ids = {github_id(url) for url in urls}
-        if len(ids) == 1:
-            identity = ids.pop()
-            if identity and scoped_id(identity):
-                candidates[remote] = identity
+    addresses = project_remotes(path, remotes)
+    candidates = {remote: identity for remote, identity in addresses.items() if scoped_id(identity)}
     if not candidates:
-        reason = f"нет remote {OWNER} (чужие и не-GitHub remote исключены)"
-        return "", "", [reason]
+        return "", "", [f"Нет однозначного адреса GitHub для {OWNER}. Другие владельцы не опрашивались."]
     if "origin" in candidates:
         chosen = "origin"
     elif len(set(candidates.values())) == 1:
         chosen = sorted(candidates)[0]
     else:
-        return "", "", [f"несколько разных репозиториев {OWNER} в remotes; требуется однозначный origin"]
+        raise SyncError(f"Несколько разных репозиториев {OWNER} в remotes. Нужен однозначный origin.")
     notes = [f"Другие remotes не опрашивались: {', '.join(r for r in remotes if r != chosen)}"] if len(remotes) > 1 else []
     return chosen, candidates[chosen], notes
 
@@ -531,6 +987,7 @@ class Repo:
     readonly: bool = False
     ignored: list[str] = field(default_factory=list)
     fetch_prefix: str = ""
+    git_only: bool = False
 
 
 def status_files(path: Path) -> list[str]:
@@ -562,6 +1019,7 @@ def worktrees(path: Path) -> dict[str, str]:
 
 
 SUBMODULES = "В проекте есть вложенные репозитории Git (submodules). Их нужно проверять отдельно."
+PARTIAL = "Это частичная копия (partial clone). Git скачивает содержимое некоторых файлов по запросу."
 SHALLOW = "Скачана только часть истории коммитов (shallow clone)."
 
 
@@ -631,6 +1089,10 @@ def current_branch(path: Path) -> str:
     return full_name.removeprefix("refs/heads/")
 
 
+class CatalogLookupError(SyncError):
+    """Нет метаданных API. Сохраняем возможность опросить исходный адрес через Git."""
+
+
 def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
     """Старый адрес может перенаправлять на новое имя того же репозитория."""
     if row.identity in catalog:
@@ -638,7 +1100,7 @@ def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
     try:
         meta = api(f"repos/{row.identity}")
     except SyncError as exc:
-        raise SyncError(f"GitHub не подтвердил доступ к {row.identity}. "
+        raise CatalogLookupError(f"GitHub не подтвердил доступ к {row.identity}. "
                         f"Существование репозитория не подтверждено. {exc}") from exc
     actual = str(meta.get("full_name", "")).lower()
     if not scoped_id(actual):
@@ -647,28 +1109,40 @@ def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
         if not meta.get("id") or catalog.get(actual, {}).get("id") != meta["id"]:
             raise SyncError("GitHub вернул другое имя. Не удалось подтвердить совпадение ID репозитория.")
         row.notes.append(f"GitHub подтвердил переименование {row.identity} → {actual}.")
-        row.blockers.append(f"В Git у {row.remote} остался старый адрес. Обновите его перед синхронизацией.")
+        hint = ("Обновить его можно в пункте 10 меню." if OWNER == "rvburov" and row.remote == "origin"
+                else "Обновите его перед синхронизацией.")
+        row.blockers.append(f"В Git у {row.remote} остался старый адрес. {hint}")
         row.identity = actual
     catalog[actual] = meta
     return meta
 
 
-def api_heads(identity: str) -> dict[str, str]:
-    if not scoped_id(identity):
-        raise SyncError(f"Проверка веток доступна только для {OWNER}")
-    branches = api(f"repos/{identity}/branches?per_page=100", pages=True)
-    try:
-        return {b["name"]: b["commit"]["sha"] for b in branches}
-    except (KeyError, TypeError) as exc:
-        raise SyncError("GitHub вернул неполные данные веток") from exc
+def advertised_refs(row: Repo) -> tuple[dict[str, str], dict[str, str]]:
+    """Читаем только опубликованные ветки и теги без догрузки неполной истории."""
+    path = Path(row.path)
+    check_destination(path, row.remote, row.remote_identity)
+    return fetch_ssh_refs(row.identity, path)
 
 
-def compare_tags(row: Repo, remote_tags: dict[str, str] | None) -> None:
+def fetch_ssh_refs(identity: str, path: Path | None = None) -> tuple[dict[str, str], dict[str, str]]:
+    url = ssh_url(identity, path)
+    args = ["ls-remote", "--refs", "--heads", "--tags", "--", url]
+    data = git(path, *args) if path is not None else command(["git", *args]).stdout
+    heads, tags = {}, {}
+    for line in data.splitlines():
+        match = re.fullmatch(r"([0-9a-f]{40}|[0-9a-f]{64})\trefs/(heads|tags)/(.+)", line)
+        if not match:
+            raise SyncError("Git вернул неожиданные данные веток или тегов.")
+        oid, kind, name = match.groups()
+        result = heads if kind == "heads" else tags
+        if name in result:
+            raise SyncError("Сервер вернул повторяющееся имя ветки или тега.")
+        result[name] = oid
+    return heads, tags
+
+
+def compare_tags(row: Repo, remote_tags: dict[str, str]) -> None:
     try:
-        if remote_tags is None:
-            # Сравниваем сами теги, включая аннотированные, а не только коммиты.
-            tags = api(f"repos/{row.identity}/git/matching-refs/tags/", pages=True)
-            remote_tags = {tag["ref"].removeprefix("refs/tags/"): tag["object"]["sha"] for tag in tags}
         local_tags = refs(Path(row.path), "refs/tags")
         for name in sorted(set(local_tags) | set(remote_tags)):
             if local_tags.get(name) != remote_tags.get(name):
@@ -688,9 +1162,11 @@ def commit_counts(row: Repo, branch: Branch) -> tuple[int, int]:
         try:
             left, right = git(Path(row.path), "rev-list", "--left-right", "--count", pair).split()
             return int(left), int(right)
-        except SyncError:
-            if row.comparison != "api":
-                raise
+        except (SyncError, ValueError) as exc:
+            if row.comparison != "git-refs" or row.git_only:
+                raise SyncError("В локальной истории недостаточно данных для сравнения.") from exc
+    if row.comparison != "git-refs" or row.git_only:
+        raise SyncError("В неполной копии без GitHub API можно сравнить только доступные коммиты.")
     # GitHub считает от base (нашего коммита) к head (коммиту на сервере).
     result = api(f"repos/{row.identity}/compare/{pair}?per_page=1")
     local, remote = result.get("behind_by"), result.get("ahead_by")
@@ -707,7 +1183,7 @@ def compare_branch(row: Repo, branch: Branch) -> None:
         row.errors.append(f"{branch.name} — не удалось сравнить историю. {exc}")
         return
     if branch.ahead and branch.behind:
-        if row.comparison == "api":
+        if row.comparison == "git-refs":
             branch.state = "diverged-unchecked"
             row.errors.append(f"{branch.name} — для проверки конфликтов нужна полная локальная история и файлы.")
             return
@@ -720,7 +1196,7 @@ def compare_branch(row: Repo, branch: Branch) -> None:
         branch.state = "ahead" if branch.ahead else "behind" if branch.behind else "equal"
 
 
-SETTINGS_PATH = Path.home() / ".config" / "github_sync" / f"{OWNER}.json"
+SETTINGS_PATH = CONFIG_DIR / f"{OWNER}.json"
 
 
 @dataclass
@@ -729,6 +1205,7 @@ class Settings:
     excluded: set[str] = field(default_factory=set)
     readonly: set[str] = field(default_factory=set)
     ignored: dict[str, list[str]] = field(default_factory=dict)
+    known: set[str] = field(default_factory=set)
 
 
 def _settings_identity(value: str) -> str:
@@ -752,7 +1229,7 @@ def _settings_path(value: str) -> Path:
 def _settings_decode(raw: dict) -> Settings:
     if not isinstance(raw, dict):
         raise SyncError("Настройки должны быть JSON-объектом.")
-    if set(raw) - {"version", "owner", "external", "excluded", "readonly", "ignored"}:
+    if set(raw) - {"version", "owner", "external", "excluded", "readonly", "ignored", "known"}:
         raise SyncError("В настройках есть неизвестные поля; файл не изменён.")
     if type(raw.get("version", 1)) is not int or raw.get("version", 1) != 1 or raw.get("owner", OWNER) != OWNER:
         raise SyncError("Не поддерживается версия или владелец файла настроек.")
@@ -766,13 +1243,13 @@ def _settings_decode(raw: dict) -> Settings:
         if identity in result.external and result.external[identity] != path:
             raise SyncError("Один репозиторий указан с разными внешними путями.")
         result.external[identity] = path
-    for name in ("excluded", "readonly"):
+    for name in ("excluded", "readonly", "known"):
         values = raw.get(name, [])
         if not isinstance(values, list) or not all(isinstance(item, str) for item in values):
             raise SyncError(f"Поле {name} в настройках должно быть списком строк.")
         target = getattr(result, name)
         for item in values:
-            target.add(str(_settings_path(item)) if name == "excluded" and item.startswith(("/", "~")) else _settings_identity(item))
+            target.add(str(_settings_path(item)) if name == "excluded" and (item.startswith("~") or Path(item).is_absolute()) else _settings_identity(item))
     for key, values in raw.get("ignored", {}).items():
         identity = _settings_identity(key)
         if not isinstance(values, list) or not all(isinstance(item, str) and item and item.isprintable() for item in values):
@@ -786,17 +1263,19 @@ def _settings_data(settings: Settings) -> dict:
         raise SyncError("Ожидается объект Settings.")
     return {"version": 1, "owner": OWNER, "external": settings.external,
             "excluded": sorted(settings.excluded), "readonly": sorted(settings.readonly),
-            "ignored": settings.ignored}
+            "ignored": settings.ignored, "known": sorted(settings.known)}
 
 
-def load_settings() -> Settings:
-    """Read only. Missing file means empty settings; malformed files stay intact."""
+def read_config(path: Path) -> dict:
+    """Отсутствующий файл допустим. Повреждённый файл не перезаписываем."""
     try:
-        descriptor = os.open(SETTINGS_PATH, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        if path.is_symlink():
+            raise SyncError(f"Настройки не должны быть символической ссылкой — {path}.")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return Settings()
+        return {}
     except OSError as exc:
-        raise SyncError(f"Не удалось открыть настройки {SETTINGS_PATH}: {exc}") from exc
+        raise SyncError(f"Не удалось открыть настройки {path}: {exc}") from exc
     try:
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode) or info.st_size > 1024 * 1024:
@@ -804,40 +1283,45 @@ def load_settings() -> Settings:
         with os.fdopen(descriptor, encoding="utf-8") as handle:
             descriptor = -1
             raw = json.load(handle)
-        return _settings_decode(raw)
+        if not isinstance(raw, dict):
+            raise SyncError(f"Неверный формат настроек в {path}.")
+        return raw
     except (OSError, UnicodeError, ValueError) as exc:
-        raise SyncError(f"Не удалось прочитать JSON настроек {SETTINGS_PATH}: {exc}") from exc
+        raise SyncError(f"Не удалось прочитать JSON настроек {path}: {exc}") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
 
 
-def save_settings(settings: Settings) -> None:
-    """Call only for an explicit menu choice. Atomic replace, 0600, no Git calls."""
-    normalized = _settings_decode(_settings_data(settings))
-    payload = json.dumps(_settings_data(normalized), ensure_ascii=False, indent=2) + "\n"
+def write_config(path: Path, data: dict) -> None:
+    """Атомарное сохранение после явного выбора в меню."""
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if len(payload.encode("utf-8")) > 1024 * 1024:
+        raise SyncError("Размер настроек превышает 1 МБ.")
     temporary = None
     descriptor = None
     try:
-        if SETTINGS_PATH.is_symlink():
+        if path.is_symlink():
             raise SyncError("Файл настроек является ссылкой; запись отменена.")
-        SETTINGS_PATH.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=".github-sync-", suffix=".tmp", dir=SETTINGS_PATH.parent)
-        os.fchmod(descriptor, 0o600)
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".github-sync-", suffix=".tmp", dir=path.parent)
+        if hasattr(os, "fchmod"):
+            os.fchmod(descriptor, 0o600)
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             descriptor = None
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, SETTINGS_PATH)
+        os.replace(temporary, path)
         temporary = None
-        directory = os.open(SETTINGS_PATH.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except OSError as exc:
-        raise SyncError(f"Не удалось сохранить настройки {SETTINGS_PATH}: {exc}") from exc
+        raise SyncError(f"Не удалось сохранить настройки {path}: {exc}") from exc
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -846,6 +1330,153 @@ def save_settings(settings: Settings) -> None:
                 os.unlink(temporary)
             except FileNotFoundError:
                 pass
+
+
+def load_settings() -> Settings:
+    return _settings_decode(read_config(SETTINGS_PATH))
+
+
+def save_settings(settings: Settings) -> None:
+    normalized = _settings_decode(_settings_data(settings))
+    write_config(SETTINGS_PATH, _settings_data(normalized))
+
+
+def account_data() -> tuple[set[str], dict[str, dict]]:
+    raw = read_config(ACCOUNTS_PATH)
+    items, profiles = raw.get("owners", []), raw.get("ssh", {})
+    if (set(raw) - {"owners", "ssh"} or not isinstance(items, list)
+            or not all(isinstance(n, str) for n in items) or not isinstance(profiles, dict)):
+        raise SyncError(f"Проверьте список владельцев в {ACCOUNTS_PATH}.")
+    for name, profile in profiles.items():
+        if (owner_name(name) != name or not isinstance(profile, dict)
+                or set(profile) - {"key", "host"} or not all(isinstance(v, str) for v in profile.values())):
+            raise SyncError(f"Проверьте настройки SSH в {ACCOUNTS_PATH}.")
+    return {owner_name(name) for name in items}, profiles
+
+
+def saved_owners() -> set[str]:
+    return account_data()[0]
+
+
+def configure_ssh(name: str, *, back: str = "Назад") -> SSHConnection | None:
+    """Сохраняем выбор только после подтверждения личного логина самим GitHub."""
+    name = owner_name(name)
+    saved, profiles = account_data()
+    if name in profiles:
+        say(f"  Сохранено для {name} — {ssh_label(profiles[name])}", "muted")
+    while True:
+        action = menu(f"SSH   /   {name}", [
+            ("auto", "Найти и проверить ключ автоматически"),
+            ("list", "Выбрать из найденных файлов ключей"),
+            ("agent", "Проверить текущие настройки OpenSSH и ssh-agent"),
+            ("key", "Ключ в другой папке — указать путь"),
+            ("host", "Ввести имя Host из ~/.ssh/config"),
+        ], back)
+        if not action:
+            return None
+        profile = {}
+        if action == "list":
+            _, files = ssh_choices(name, profiles)
+            selected = pick("Файлы ключей", [(p, ssh_label(p)) for p in files])
+            if not selected:
+                continue
+            profile = selected
+        elif action == "key":
+            say("  Введите только путь к файлу без .pub. Содержимое ключа не вставляйте.", "warning")
+            value = prompt("Путь, например ~/.ssh/id_ed25519, Enter — назад").strip("\"'")
+            if not value:
+                continue
+            profile = {"key": value}
+        elif action == "host":
+            value = prompt("Имя Host, например github-personal, Enter — назад")
+            if not value:
+                continue
+            profile = {"host": value}
+        try:
+            if action == "auto":
+                profile, connection = auto_ssh(name, profiles)
+            else:
+                say(f"  Проверяю SSH для {name} — {ssh_label(profile)}…", "muted")
+                connection = connect_ssh(name, profile)
+        except (SyncError, OSError, RuntimeError) as exc:
+            say(f"  ! {exc} Настройки не изменены.", "warning")
+            continue
+        if account_data() != (saved, profiles):
+            raise SyncError("Настройки изменились во время проверки. Повторите выбор.")
+        if profiles.get(name) != profile or name not in saved:
+            profiles[name] = profile
+            write_config(ACCOUNTS_PATH, {"owners": sorted(saved | {name}), "ssh": profiles})
+        say(f"  ✓ GitHub подтвердил {connection.owner}. Сохранено — {ssh_label(profile)}.", "ok")
+        return connection
+
+
+def choose_owner(root: Path, depth: int | None) -> str:
+    say("Ищу владельцев по локальным адресам GitHub…", "muted")
+    detected, notices = local_owners(root, depth)
+    for notice in notices:
+        say(f"  ! {notice}", "warning")
+    while True:
+        try:
+            saved, profiles = account_data()
+            can_save = True
+        except SyncError as exc:
+            say(f"  ! {exc} Настройки не будут перезаписаны.", "warning")
+            saved, profiles, can_save = set(), {}, False
+        names = sorted(detected | saved)
+        options = [(name, name) for name in names]
+        options.append(("+", "Добавить аккаунт вручную" if can_save else "Ввести логин на этот запуск"))
+        if names and can_save:
+            options.append((":", "Настроить SSH для аккаунта"))
+        if saved:
+            options.append(("-", "Убрать аккаунт из сохранённых"))
+        choice = menu("ВЫБОР АККАУНТА GITHUB", options, "Выход")
+        if choice not in {"+", "-", ":"}:
+            return choice
+        try:
+            if choice == ":":
+                name = pick("Какой аккаунт настроить?", [(n, n) for n in names])
+                if name and configure_ssh(name):
+                    return name
+                continue
+            if choice == "+":
+                value = prompt("Логин владельца на GitHub, Enter — назад")
+                if not value:
+                    continue
+                name = owner_name(value)
+                if not can_save:
+                    return name
+                action = menu(name, [
+                    ("ssh", "Настроить SSH, сохранить и проверить"),
+                    ("save", "Сохранить логин и проверить с текущими настройками"),
+                    ("once", "Проверить один раз"),
+                ])
+                if not action:
+                    continue
+                if action == "ssh":
+                    if configure_ssh(name):
+                        return name
+                    continue
+                if action == "once" or name in saved:
+                    return name
+                updated = saved | {name}
+            else:
+                name = pick("Убрать из сохранённых", [(n, n) for n in sorted(saved)])
+                if not name:
+                    continue
+                if name in detected:
+                    say("  Владелец останется в меню, пока есть локальные проекты с его адресом.", "muted")
+                if not confirm(f"Убрать {name} из списка и забыть настройку SSH скрипта? Файлы ключей и проекты сохранятся."):
+                    continue
+                updated = saved - {name}
+            if account_data() != (saved, profiles):
+                raise SyncError("Список изменился в другом процессе. Повторите выбор.")
+            if choice == "-":
+                profiles.pop(name, None)
+            write_config(ACCOUNTS_PATH, {"owners": sorted(updated), "ssh": profiles})
+            if choice == "+":
+                return name
+        except SyncError as exc:
+            say(f"  ! {exc}", "warning")
 
 
 def _settings_repo_identity(path: Path) -> str:
@@ -881,7 +1512,7 @@ def apply_settings(settings: Settings, paths: list[Path], plain: list[str],
     This function does not save settings or change repository state.
     """
     settings = _settings_decode(_settings_data(settings))
-    excluded_paths = {item for item in settings.excluded if item.startswith("/")}
+    excluded_paths = {item for item in settings.excluded if Path(item).is_absolute()}
     suppressed = settings.excluded - excluded_paths
     candidates = {path.resolve() for path in paths}
     known = {}
@@ -918,8 +1549,9 @@ def apply_settings(settings: Settings, paths: list[Path], plain: list[str],
 
 
 def inspect_repo(path: Path, catalog: dict[str, dict] | None, index: int,
-                 cleanup_paths: list[Path] | None = None, settings: Settings | None = None) -> Repo:
-    row = Repo(str(path))
+                 cleanup_paths: list[Path] | None = None, settings: Settings | None = None,
+                 *, git_only: bool = False) -> Repo:
+    row = Repo(str(path), git_only=git_only)
     try:
         remotes = git(path, "remote").splitlines()
         row.unlinked = not remotes
@@ -933,7 +1565,7 @@ def inspect_repo(path: Path, catalog: dict[str, dict] | None, index: int,
         row.current = current_branch(path)
         row.blockers = blockers(path)
         if partial:
-            row.blockers.append("Это частичная копия (partial clone). Git скачивает содержимое некоторых файлов по запросу.")
+            row.blockers.append(PARTIAL)
         if not row.current:
             row.blockers.append("Открыт отдельный коммит вне ветки (detached HEAD).")
         try:
@@ -956,27 +1588,53 @@ def inspect_repo(path: Path, catalog: dict[str, dict] | None, index: int,
                 row.notes.append("Локальных веток с коммитами пока нет")
             return row
         check_destination(path, row.remote, row.remote_identity)
-        meta = resolve_repository(row, catalog)
-        if settings and row.identity in settings.excluded:
-            return row
-        if meta.get("archived") or meta.get("disabled"):
-            row.blockers.append("Репозиторий архивирован на GitHub." if meta.get("archived") else "GitHub отключил репозиторий.")
+        if not git_only:
+            if not catalog or catalog.get(row.identity, {}).get("git_only"):
+                git_only = row.git_only = True
+            else:
+                try:
+                    meta = resolve_repository(row, catalog)
+                except CatalogLookupError:
+                    # Ошибка проверки ID или владельца по-прежнему останавливает проверку.
+                    git_only = row.git_only = True
+                else:
+                    if settings and row.identity in settings.excluded:
+                        return row
+                    if meta.get("archived") or meta.get("disabled"):
+                        row.blockers.append("Репозиторий архивирован на GitHub." if meta.get("archived") else "GitHub отключил репозиторий.")
+            if git_only:
+                row.notes.append("В доступном каталоге нет этого адреса. Сравнение через Git.")
         if partial or SHALLOW in row.blockers or row.identity != row.remote_identity:
-            remote_heads = api_heads(row.identity)
-            row.comparison = "api"
-            compare_tags(row, None)
+            remote_heads, remote_tags = advertised_refs(row)
+            row.comparison = "git-refs"
+            compare_tags(row, remote_tags)
         else:
             prefix = f"{FETCH_PREFIX}/r{index}"
             if cleanup_paths is not None:
                 cleanup_paths.append(path)
-            git(path, "-c", "http.followRedirects=false", "fetch", "--atomic", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                "--refmap=", "--no-prune", "--no-prune-tags", "--no-auto-maintenance", row.remote,
-                f"+refs/heads/*:{prefix}/heads/*", f"+refs/tags/*:{prefix}/tags/*")
-            row.fetched = True
-            row.fetch_prefix = prefix
-            remote_heads = refs(path, prefix + "/heads")
-            row.comparison = "git"
-            compare_tags(row, refs(path, prefix + "/tags"))
+            try:
+                git(path, "-c", "http.followRedirects=false", "fetch", "--atomic", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+                    "--refmap=", "--no-prune", "--no-prune-tags", "--no-auto-maintenance", ssh_url(row.identity, path),
+                    f"+refs/heads/*:{prefix}/heads/*", f"+refs/tags/*:{prefix}/tags/*")
+            except SyncError as exc:
+                # Попробуем получить только ссылки, не меняя протокол и не разрешая запись.
+                try:
+                    remote_heads, remote_tags = advertised_refs(row)
+                except SyncError as ref_error:
+                    raise SyncError(f"Не удалось получить историю по SSH. {exc} Список веток недоступен. {ref_error}") from ref_error
+                row.comparison = "git-refs"
+                row.blockers.append("Через SSH получен только список веток и тегов. Обновление отключено.")
+                row.notes.append(f"Не удалось получить объекты через Git. {clean_text(str(exc))}")
+                compare_tags(row, remote_tags)
+            else:
+                row.fetched = True
+                row.fetch_prefix = prefix
+                remote_heads = refs(path, prefix + "/heads")
+                row.comparison = "git"
+                compare_tags(row, refs(path, prefix + "/tags"))
+        if git_only:
+            # Только успешно опрошенные адреса. Не приписываем им ID, видимость или основную ветку.
+            catalog.setdefault(row.identity, {"full_name": row.identity, "git_only": True})
         mapped = set()
         for branch in row.branches:
             name = branch.name
@@ -1087,6 +1745,15 @@ def file_status(entry: str) -> str:
     return f"{name} — {', '.join(parts)}"
 
 
+def show_working_files(row: Repo, limit: int | None = None) -> None:
+    entries = row.dirty or []
+    for line in entries[:limit]:
+        conflict = line[:2] in CONFLICT_CODES
+        say(("    ! " if conflict else "      ") + file_status(line), "error" if conflict else "local")
+    if limit is not None and len(entries) > limit:
+        say(f"      Ещё файлов — {len(entries) - limit}. Полный список в «Локальных правках».", "muted")
+
+
 def show_local(row: Repo) -> None:
     if row.current is None:
         say("  ! Текущую ветку не удалось определить.", "error")
@@ -1122,23 +1789,21 @@ def show_local(row: Repo) -> None:
         say(f"    Изменённые файлы — {dirty}   |   Отложенные изменения (stash) — {stash}", "local")
     else:
         say("    Нет изменений в файлах и записей stash", "muted")
-    for line in row.dirty or []:
-        conflict = line[:2] in CONFLICT_CODES
-        say(("    ! " if conflict else "      ") + file_status(line), "error" if conflict else "local")
+    show_working_files(row)
     for tag in row.tags:
         say("  • Отличается тег — " + tag, "warning")
 
 
 def github_only(rows: list[Repo], catalog: dict[str, dict], archived_names: set[str],
                 notices: list[str]) -> dict[str, dict[str, str] | None]:
-    """Для проектов без активной копии читаем ветки через API без clone."""
+    """Для проектов без активной копии читаем ветки по SSH без скачивания."""
     seen = {row.identity for row in rows if row.identity}
     heads = {}
     for identity in sorted(set(catalog) - seen):
         if not scoped_id(identity) or identity.split("/")[1].casefold() in archived_names:
             continue
         try:
-            heads[identity] = api_heads(identity)
+            heads[identity], _ = fetch_ssh_refs(identity)
         except (SyncError, KeyError, TypeError) as exc:
             notices.append(f"{identity} — не удалось получить ветки GitHub: {exc}")
             heads[identity] = None
@@ -1147,7 +1812,7 @@ def github_only(rows: list[Repo], catalog: dict[str, dict], archived_names: set[
 
 def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[str],
                 notices: list[str], missing: dict[str, dict[str, str] | None],
-                suppressed: set[str] | None = None) -> None:
+                suppressed: set[str] | None = None, *, git_only: bool = False, public_only: bool = False) -> None:
     copies = Counter(row.identity for row in rows if row.identity)
     ordered = sorted(rows, key=lambda row: ((row.identity or Path(row.path).name).casefold(), row.path))
     active = [(row, b) for row in ordered for b in row.branches if b.local and b.name == row.current]
@@ -1157,14 +1822,27 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
         say(f"  Локальных копий вне archive — {len(rows)}")
         say("  ! Данных GitHub нет. Отставание и конфликты с сервером не проверены.", "error")
     else:
-        matched = set(catalog) & set(copies)
-        hidden = (suppressed or set()) & set(catalog) - matched
-        skipped = len(set(catalog) - matched - set(missing) - hidden)
-        say(f"  Локально {len(rows)}   |   На GitHub {len(catalog)}   |   С обеих сторон {len(matched)}")
-        if skipped:
-            say(f"  Пропущено по совпадению имени с папкой в archive — {skipped}", "muted")
-        if hidden:
-            say(f"  Пропущено по настройкам и внешним путям — {len(hidden)}", "muted")
+        if git_only:
+            reached = sum(r.comparison in {"git", "git-refs"} for r in rows)
+            say(f"  Локальных папок с Git — {len(rows)}   |   "
+                f"Проверено через Git — {reached} из {sum(copies.values())} с привязкой")
+            say("  Проверены только известные адреса. Добавить SSH-адрес можно в пункте 4.", "muted")
+        else:
+            listed = {key for key, meta in catalog.items() if not meta.get("git_only")}
+            matched = listed & set(copies)
+            hidden = (suppressed or set()) & listed - matched
+            skipped = len(listed - matched - set(missing) - hidden)
+            scope = "Открытых на GitHub" if public_only else "Доступно на GitHub"
+            say(f"  Локально {len(rows)}   |   {scope} {len(listed)}   |   С обеих сторон {len(matched)}")
+            if public_only:
+                say("  Закрытые проекты без местной копии можно добавить по SSH-адресу в пункте 4.", "muted")
+            by_git = sum(row.git_only and bool(row.comparison) for row in rows)
+            if by_git:
+                say(f"  Дополнительно проверено через Git вне каталога — {by_git}.", "muted")
+            if skipped:
+                say(f"  Пропущено по совпадению имени с папкой в archive — {skipped}", "muted")
+            if hidden:
+                say(f"  Пропущено по настройкам и внешним путям — {len(hidden)}", "muted")
         compared = [b for _, b in active if b.remote and b.state != "stale"]
         equal = sum(b.state == "equal" for b in compared)
         if compared:
@@ -1204,7 +1882,8 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     for message in notices:
         say("  ! Проверка неполная — " + message, "error")
     if missing:
-        show_names("На GitHub без привязанной копии", [name.split("/")[1] for name in missing])
+        label = "Известные репозитории без привязанной копии"
+        show_names(label, [name.split("/")[1] for name in missing])
 
     section("ПРОЕКТЫ")
     say("  * Текущая ветка. Статус ветки относится к коммитам.", "muted")
@@ -1222,9 +1901,9 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
         if row.identity:
             reasons = sync_reasons(row, copies[row.identity])
             if reasons:
-                wrapped("• Изменение веток через sync недоступно. " + " ".join(reasons), "warning")
-    if catalog is not None:
-        section(f"НА GITHUB БЕЗ ПРИВЯЗАННОЙ КОПИИ — {len(missing)}")
+                wrapped("• Изменение веток в меню недоступно. " + " ".join(reasons), "warning")
+    if catalog is not None and (not git_only or missing):
+        section(f"ИЗВЕСТНЫЕ РЕПОЗИТОРИИ БЕЗ ПРИВЯЗАННОЙ КОПИИ — {len(missing)}")
         for identity, heads in missing.items():
             say("  " + identity + (" [архивирован на GitHub]" if catalog[identity].get("archived") else ""), "title")
             if heads is None:
@@ -1251,8 +1930,139 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     say("  Общее обновление не затрагивает правки вне коммитов, теги, stash, LFS и подмодули.", "muted")
 
 
-def prompt(message: str) -> str:
-    return input(clean_text(message) + " › ").strip()
+_ARROWS = {"A": "UP", "B": "DOWN", "C": "RIGHT", "D": "LEFT", "H": "HOME", "F": "END"}
+
+
+def terminal_key(read_char) -> str:
+    first = read_char()
+    if first != "\x1b":
+        return first
+    # В режиме приложения Terminal/iTerm отправляют ESC O A, в обычном — ESC [ A.
+    if read_char(True) not in ("[", "O"):
+        return "IGNORE"
+    seq = ""
+    for _ in range(16):
+        char = read_char(True)
+        if not char:
+            return "IGNORE"
+        if "@" <= char <= "~":
+            if char == "~":
+                return {"1": "HOME", "3": "DELETE", "4": "END", "7": "HOME",
+                        "8": "END", "200": "PASTE", "201": "END_PASTE"}.get(seq, "IGNORE")
+            return _ARROWS.get(char, "IGNORE")
+        seq += char
+    return "IGNORE"
+
+
+def edit_line(label: str, options: list[str], get_key) -> str:
+    """Меню и редактирование в одной строке. Подтверждения не берём из истории."""
+    width = max(12, shutil.get_terminal_size().columns - 2)
+    label = clean_text(label).replace("\n", " ").replace("\t", " ")
+    if len(label) + 10 >= width:
+        print(label)
+        label = "› "
+    line = ""
+    cursor = 0
+    selected = None
+    pasted = False
+    while True:
+        # Оставляем курсор в пределах строки даже при вводе длинного пути.
+        start = max(0, cursor - (width - len(label) - 1))
+        shown = line[start:]
+        if selected is not None:
+            shown += "   " + clean_text(options[selected - 1]).replace("\n", " ").replace("\t", " ")
+        display = (label + shown)[:width]
+        print("\r" + display.ljust(width) + "\r" + label + line[start:cursor], end="", flush=True)
+        key = get_key()
+        if not key or key == "\x04" and not line:
+            raise EOFError
+        if key == "\x03":
+            raise KeyboardInterrupt
+        if key in ("PASTE", "END_PASTE"):
+            pasted = key == "PASTE"
+            continue
+        if pasted and (len(key) != 1 or not key.isprintable()):
+            continue
+        if key in ("\r", "\n"):
+            print("\r" + " " * width + "\r" + label + line, flush=True)
+            return line.strip()
+        if key in ("UP", "DOWN"):
+            if not options or line and selected is None and not line.isdecimal():
+                continue
+            if selected is None:
+                selected = int(line) if line and len(line) <= 3 and int(line) <= len(options) else 0
+            selected = (selected + (1 if key == "DOWN" else -1)) % (len(options) + 1)
+            line = str(selected) if selected else ""
+            selected = selected or None
+            cursor = len(line)
+            continue
+        if key == "IGNORE":
+            continue
+        selected = None
+        if key in ("LEFT", "\x02"):
+            cursor = max(0, cursor - 1)
+        elif key in ("RIGHT", "\x06"):
+            cursor = min(len(line), cursor + 1)
+        elif key in ("HOME", "\x01"):
+            cursor = 0
+        elif key in ("END", "\x05"):
+            cursor = len(line)
+        elif key in ("\x7f", "\b") and cursor:
+            line = line[:cursor - 1] + line[cursor:]
+            cursor -= 1
+        elif key in ("DELETE", "\x04"):
+            line = line[:cursor] + line[cursor + 1:]
+        elif key == "\x15":
+            line, cursor = line[cursor:], 0
+        elif key == "\x0b":
+            line = line[:cursor]
+        elif len(key) == 1 and key.isprintable():
+            line = line[:cursor] + key + line[cursor:]
+            cursor += 1
+
+
+def prompt(message: str, options: list[str] | None = None) -> str:
+    label = clean_text(message) + " › "
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.environ.get("TERM") == "dumb":
+        return input(label).strip()
+    if os.name == "nt":
+        import msvcrt
+
+        def windows_key():
+            char = msvcrt.getwch()
+            if char in ("\x00", "\xe0"):
+                return {"H": "UP", "P": "DOWN", "M": "RIGHT", "K": "LEFT",
+                        "G": "HOME", "O": "END", "S": "DELETE"}.get(msvcrt.getwch(), "IGNORE")
+            return char
+
+        return edit_line(label, options or [], windows_key)
+
+    import codecs
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    previous = termios.tcgetattr(fd)
+    decoder = codecs.getincrementaldecoder(sys.stdin.encoding or "utf-8")(errors="replace")
+
+    def read_char(continuation=False):
+        if continuation and not select.select([fd], [], [], 0.12)[0]:
+            return ""
+        while True:
+            data = os.read(fd, 1)
+            if not data:
+                return ""
+            if char := decoder.decode(data):
+                return char
+
+    try:
+        tty.setcbreak(fd, termios.TCSANOW)
+        print("\x1b[?2004h", end="", flush=True)
+        return edit_line(label, options or [], lambda: terminal_key(read_char))
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, previous)
+        print("\x1b[?2004l", end="", flush=True)
 
 
 def confirm(question: str) -> bool:
@@ -1286,12 +2096,12 @@ def parse_project_numbers(value: str, total: int) -> list[int]:
     return sorted(selected)
 
 
-def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад") -> str:
-    """Номера относятся к видимым пунктам. Пустой ввод никогда не выбирает действие."""
+def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *, size: int = 9) -> str:
+    """Нумерация и выбор стрелками относятся к текущей странице."""
     if not choices:
         say("  Сейчас здесь нет доступных действий.", "muted")
         return ""
-    offset, query, size = 0, "", 9
+    offset, query = 0, ""
     while True:
         items = [(key, label) for key, label in choices if query in label.casefold()]
         page = items[offset:offset + size]
@@ -1301,8 +2111,8 @@ def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад") -
         if len(choices) > size:
             say(f"  {offset + 1 if items else 0}–{offset + len(page)} из {len(items)}    "
                 "> далее   < назад   /текст поиск   / сброс", "muted")
-        say(f"  0.  {back}  (Enter)", "muted")
-        answer = prompt("Выбор")
+        say(f"  0.  {back}  (Enter)     ↑↓ выбрать пункт, Enter открыть", "muted")
+        answer = prompt("Выбор", [label for _, label in page])
         if answer in {"", "0"}:
             return ""
         if answer in {str(i) for i in range(1, len(page) + 1)}:
@@ -1333,7 +2143,7 @@ def assert_ready(row: Repo, branch: Branch | None = None) -> None:
         raise SyncError("Путь ведёт в архив. Действие отменено.")
     check_destination(path, row.remote, row.identity)
     if partial_clone(path) or status_files(path) or blockers(path):
-        raise SyncError("Рабочая папка изменилась или заблокирована; повторите check")
+        raise SyncError("Рабочая папка изменилась или заблокирована. Повторите проверку в пункте 8.")
     if not row.current or current_branch(path) != row.current:
         raise SyncError("Текущая ветка изменилась после проверки.")
     if branch is not None:
@@ -1358,7 +2168,7 @@ def remote_sha(row: Repo, name: str) -> str:
     path = Path(row.path)
     check_destination(path, row.remote, row.identity)
     ref = f"refs/heads/{name}"
-    result = git(path, "-c", "http.followRedirects=false", "ls-remote", "--heads", row.remote, ref)
+    result = git(path, "-c", "http.followRedirects=false", "ls-remote", "--heads", ssh_url(row.identity, path), ref)
     for entry in result.splitlines():
         sha, _, full_name = entry.partition("\t")
         if full_name == ref:
@@ -1422,19 +2232,36 @@ def push_branch(row: Repo, branch: Branch, target: str, meta: dict) -> bool:
     path = Path(row.path)
     check_destination(path, row.remote, row.identity, push=True)
     if remote_sha(row, branch.remote_name) != branch.remote:
-        raise SyncError("Ветка GitHub изменилась после check; повторите проверку")
-    visibility = "PUBLIC" if not meta.get("private", True) else "PRIVATE"
+        raise SyncError("Ветка GitHub изменилась. Повторите проверку в пункте 8.")
+    if row.git_only:
+        if not row.fetched or row.identity != row.remote_identity or row.comparison != "git":
+            raise SyncError("Для отправки нужна полная проверка адреса и веток через Git.")
+        urls = remote_urls(path, row.remote)
+        if len(urls) != 1 or remote_urls(path, row.remote, True) != urls:
+            raise SyncError("Без API отправка возможна только при совпадении адресов получения и отправки.")
+        visibility = "ВИДИМОСТЬ НЕИЗВЕСТНА"
+    else:
+        visibility = "PUBLIC" if not meta.get("private", True) else "PRIVATE"
     say(f"\n↑ К отправке на GitHub — {row.identity}:{branch.remote_name} [{visibility}], SHA {target}", "local")
     preview(path, branch.remote, target)
-    if not confirm("Отправить эти коммиты на GitHub? Это может запустить CI/CD."):
-        return False
-    verify_repository(row.identity, meta)
+    if row.git_only:
+        say("  Git не подтверждает ID, владельца после переименования и приватность. "
+            "Коммиты могут стать общедоступными. Возможен запуск CI/CD.", "warning")
+        if prompt(f"Для отправки введите {row.identity} целиком, Enter — отмена") != row.identity:
+            return False
+    else:
+        if not confirm("Отправить эти коммиты на GitHub? Это может запустить CI/CD."):
+            return False
+        verify_repository(row.identity, meta)
     assert_ready(row, branch)
     check_destination(path, row.remote, row.identity, push=True)
+    if row.git_only and (remote_urls(path, row.remote) != urls or remote_urls(path, row.remote, True) != urls):
+        raise SyncError("Адрес изменился во время подтверждения. Отправка отменена.")
     if remote_sha(row, branch.remote_name) != branch.remote:
         raise SyncError("Ветка GitHub изменилась во время подтверждения; push отменен")
     # Явный SHA, refspec и remote; настройки push.default/push refspec не влияют.
-    git(path, "-c", "http.followRedirects=false", "-c", "push.followTags=false", "push", "--no-follow-tags", "--recurse-submodules=no", row.remote, f"{target}:refs/heads/{branch.remote_name}")
+    git(path, "-c", "push.followTags=false", "push", "--no-follow-tags", "--recurse-submodules=no",
+        ssh_url(row.identity, path, push=True), f"{target}:refs/heads/{branch.remote_name}")
     if remote_sha(row, branch.remote_name) != target:
         raise SyncError("Push завершился, но серверный SHA уже отличается; требуется повторная проверка")
     branch.remote = target
@@ -1586,7 +2413,7 @@ def delete_branch(row: Repo, branch: Branch, meta: dict, remote: bool) -> bool:
         check_destination(path, row.remote, row.identity, push=True)
         git(path, "-c", "http.followRedirects=false", "-c", "push.followTags=false", "push",
             "--no-follow-tags", "--recurse-submodules=no",
-            f"--force-with-lease=refs/heads/{name}:{expected}", row.remote, f":refs/heads/{name}")
+            f"--force-with-lease=refs/heads/{name}:{expected}", ssh_url(row.identity, path, push=True), f":refs/heads/{name}")
         if remote_sha(row, name):
             raise SyncError("Удаление отправлено, но ветка снова существует; обновите проверку")
     else:
@@ -1806,18 +2633,11 @@ def sync_branch(row: Repo, branch: Branch, meta: dict) -> bool:
         say("  Исходная ветка не изменена. Кандидат и worktree сохранены для просмотра.")
         return False
     if remote_sha(row, branch.remote_name) != branch.remote:
-        raise SyncError("GitHub изменился во время слияния; кандидат сохранен, повторите check")
+        raise SyncError("GitHub изменился во время слияния. Вариант слияния сохранён. Повторите проверку в пункте 8.")
     apply_local(row, branch, target)
     branch.state = "ahead"
     say("  Слияние применено локально. Отправку на GitHub можно выбрать отдельно.", "ok")
     return True
-
-
-def github_url(identity: str) -> str:
-    if not scoped_id(identity):
-        raise SyncError(f"Разрешены только репозитории {OWNER}")
-    protocol = command(["gh", "config", "get", "git_protocol", "--host", "github.com"], ok=(0, 1)).stdout.strip()
-    return f"git@github.com:{identity}.git" if protocol == "ssh" else f"https://github.com/{identity}.git"
 
 
 def local_project_without_remote(path: Path) -> Path:
@@ -1854,9 +2674,7 @@ def attach_project(path: Path, identity: str) -> bool:
     if not confirm(f"Добавить origin {url} в проект {path}? Отправка коммитов выполняется отдельным действием."):
         return False
     path = local_project_without_remote(path)
-    meta = api(f"repos/{identity}")
-    if not isinstance(meta, dict) or str(meta.get("full_name", "")).lower() != identity:
-        raise SyncError("GitHub не подтвердил выбранный репозиторий; origin не добавлен")
+    fetch_ssh_refs(identity, path)
     proposed_origin(path, identity, url)
     git(path, "remote", "add", "origin", url)
     try:
@@ -1865,43 +2683,6 @@ def attach_project(path: Path, identity: str) -> bool:
     except SyncError as exc:
         raise SyncError(f"origin добавлен, но его адрес не подтвержден: {exc}. Проверьте git remote -v перед дальнейшими действиями") from exc
     say(f"Добавлен origin для {path} → {identity}. Коммиты не отправлялись.", "ok")
-    return True
-
-
-def create_private(path: Path, name: str) -> bool:
-    path = local_project_without_remote(path)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", name) or name.casefold() in {".", "..", ".git"}:
-        raise SyncError("Имя GitHub-проекта: 1–100 букв, цифр, точек, дефисов или подчёркиваний")
-    identity = f"{OWNER}/{name}".lower()
-    url = proposed_origin(path, identity)
-    if not confirm(f"Создать пустой ПРИВАТНЫЙ репозиторий {identity} и добавить origin {url} в {path}? Файлы и коммиты останутся локально."):
-        return False
-    path = local_project_without_remote(path)
-    proposed_origin(path, identity, url)
-    account = api("user")
-    if not isinstance(account, dict) or str(account.get("login", "")).lower() != OWNER:
-        raise SyncError(f"Перед созданием требуется активный аккаунт GitHub {OWNER}; репозиторий не создан")
-    # POST атомарно отклонит занятое имя; auto_init=false сохраняет пустую историю.
-    try:
-        response = command(["gh", "api", "--hostname", "github.com", "--method", "POST", "user/repos",
-                            "-f", f"name={name}", "-F", "private=true", "-F", "auto_init=false"])
-    except SyncError as exc:
-        raise SyncError(f"Создание {identity} не подтверждено: {exc}. Проверьте наличие проекта на GitHub перед повтором; существующий проект можно привязать отдельно") from exc
-    try:
-        meta = json.loads(response.stdout)
-    except (ValueError, TypeError) as exc:
-        raise SyncError(f"Ответ GitHub не разобран; {identity} мог быть создан. Проверьте GitHub и при необходимости используйте привязку существующего проекта") from exc
-    if not isinstance(meta, dict) or str(meta.get("full_name", "")).lower() != identity or meta.get("private") is not True:
-        raise SyncError(f"GitHub не подтвердил PRIVATE {identity}; origin не добавлен. Проверьте владельца и видимость созданного проекта на GitHub")
-    try:
-        path = local_project_without_remote(path)
-        proposed_origin(path, identity, url)
-        git(path, "remote", "add", "origin", url)
-        check_destination(path, "origin", identity)
-        check_destination(path, "origin", identity, push=True)
-    except SyncError as exc:
-        raise SyncError(f"PRIVATE {identity} уже создан, но привязка origin не завершена: {exc}. Проверьте git remote -v и выберите привязку существующего проекта; повторно создавать его не нужно") from exc
-    say(f"Создан приватный {identity}. В {path} добавлен origin. Отправка коммитов — отдельное действие.", "ok")
     return True
 
 
@@ -1966,17 +2747,429 @@ def clone_missing(identity: str, meta: dict, root: Path, *, confirmed: bool = Fa
     if os.path.lexists(destination):
         say(f"  • Пропуск clone {identity} — путь уже занят — {destination}", "warning")
         return False
-    verify_repository(identity, meta, allow_archived=True)
-    # insteadOf из global config может перенаправить даже известный URL.
-    resolved = command(["git", "ls-remote", "--get-url", url]).stdout.strip()
-    if github_id(resolved) != identity:
-        raise SyncError("Git URL rewrite перенаправляет clone; действие запрещено")
+    if meta.get("git_only"):
+        fetch_ssh_refs(identity)
+    else:
+        verify_repository(identity, meta, allow_archived=True)
+    if ssh_url(identity) != url:
+        raise SyncError("SSH-адрес изменился. Клонирование отменено.")
     if os.path.lexists(destination):
         say(f"  • Пропуск clone {identity} — путь уже занят — {destination}", "warning")
         return False
     command(["git", "-c", "http.followRedirects=false", "clone", "--no-recurse-submodules", "--", url, str(destination)])
     say(f"  ✓ Клонирован {identity} в {destination}", "ok")
     return True
+
+
+def missing_objects(path: Path) -> list[str]:
+    """Все локальные ссылки, история перемещений веток и индексы рабочих копий."""
+    result = git(path, "rev-list", "--objects", "--no-object-names", "--all",
+                 "--reflog", "--indexed-objects", "--missing=print")
+    missing = {line[1:] for line in result.splitlines() if line.startswith("?")}
+    if any(not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid) for oid in missing):
+        raise SyncError("Git вернул некорректный список недостающих объектов.")
+    return sorted(missing)
+
+
+def verify_source_identity(row: Repo, meta: dict) -> None:
+    """Старое имя принимаем только при совпадении постоянного ID на GitHub."""
+    path = Path(row.path)
+    old = row.remote_identity
+    if OWNER != "rvburov" or not scoped_id(old) or not scoped_id(row.identity):
+        raise SyncError("Операция доступна только для подтверждённых репозиториев rvburov.")
+    if SSH_ACTIVE is None or SSH_ACTIVE.owner != OWNER:
+        raise SyncError("Не подтверждён аккаунт SSH. Повторите проверку.")
+    check_destination(path, row.remote, old)
+    if not meta.get("id"):
+        raise SyncError("GitHub не подтвердил ID репозитория.")
+    verify_repository(row.identity, meta)
+    if old == row.identity:
+        return
+    previous = api(f"repos/{old}")
+    if (not isinstance(previous, dict) or previous.get("id") != meta["id"]
+            or str(previous.get("full_name", "")).lower() != row.identity):
+        raise SyncError("Не удалось подтвердить переименование проекта по ID.")
+
+
+def conversion_source(row: Repo, meta: dict) -> str:
+    verify_source_identity(row, meta)
+    return ssh_url(row.identity, Path(row.path))
+
+
+def check_linked_copies(path: Path) -> None:
+    # Резерв покрывает вложенные worktree, в том числе после переноса общей папки.
+    # Для внешних копий нельзя обещать сохранение локальных файлов этим резервом.
+    storage = path / ".git/worktrees"
+    if storage.is_symlink():
+        raise SyncError("Каталог рабочих копий является ссылкой.")
+    if not storage.is_dir():
+        return
+    for admin in storage.iterdir():
+        link = admin / "gitdir"
+        if admin.is_symlink() or link.is_symlink() or not link.is_file():
+            raise SyncError(f"Не удалось проверить рабочую копию {admin.name}.")
+        marker = admin / os.fsdecode(link.read_bytes().rstrip(b"\r\n"))
+        if in_archive(marker):
+            raise SyncError("Связанная рабочая копия находится в archive.")
+        marker = marker.resolve()
+        if marker.is_relative_to(path) and not in_archive(marker) and marker.is_file():
+            continue
+        # Обе стороны ссылки могли сохранить старый корень после переноса.
+        if not marker.exists() and marker.name == ".git" and len(marker.parents) >= 4:
+            old_root = marker.parents[3]
+            candidate = path / marker.relative_to(old_root)
+            if (marker.parents[1].name == "worktrees" and not in_archive(candidate)
+                    and candidate.resolve() == candidate and candidate.is_file()):
+                previous = old_root / ".git/worktrees" / admin.name
+                if candidate.read_bytes().rstrip(b"\r\n") == b"gitdir: " + os.fsencode(previous):
+                    continue
+        raise SyncError(f"Рабочая копия {admin.name} не подтверждена внутри проекта. Проверьте git worktree list.")
+
+
+def conversion_config(row: Repo) -> tuple[bytes, list[str]]:
+    """Действие доступно и с правками в файлах. Менять индекс или ветки ему не нужно."""
+    path = Path(row.path)
+    dot = path / ".git"
+    if (not path.is_absolute() or path.resolve() != path or in_archive(path)
+            or not dot.is_dir() or dot.is_symlink() or archived_git_dir(path)):
+        raise SyncError("Нужна основная папка проекта с собственной .git вне archive.")
+    if (Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
+            or Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != dot
+            or os.path.lexists(dot / "objects/info/alternates") or os.path.lexists(dot / "objects/info/http-alternates")):
+        raise SyncError("Обнаружена внешняя база Git. Автоматическое преобразование отключено.")
+    for item in (dot / "config", dot / "objects", dot / "objects/pack", dot / "objects/info"):
+        if item.is_symlink():
+            raise SyncError(f"Служебный путь Git является ссылкой — {item}")
+    if any(os.path.lexists(dot / name) for name in ("config.lock", "index.lock", "HEAD.lock", "packed-refs.lock")):
+        raise SyncError("Работает другой процесс Git. Завершите его и повторите проверку.")
+    check_linked_copies(path)
+    problems = blockers(path)
+    if problems:
+        raise SyncError(" ".join(problems))
+    if current_branch(path) != row.current or not row.current:
+        raise SyncError("Текущая ветка изменилась или не выбрана. Повторите проверку.")
+    active = active_branch(row)
+    if not active or git(path, "rev-parse", "--verify", "HEAD") != active.local:
+        raise SyncError("Текущий коммит не подтверждён. Повторите проверку.")
+    if status_files(path) != row.dirty:
+        raise SyncError("Список локальных изменений поменялся. Откройте меню заново.")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", row.remote):
+        raise SyncError("Недопустимое имя источника Git.")
+    check_destination(path, row.remote, row.remote_identity)
+    # Не отключаем чужие источники и параметры из глобальных или подключаемых файлов.
+    pattern = r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$"
+    def fields(*options: str) -> list[str]:
+        return command(["config", *options, "--name-only", "--get-regexp", pattern],
+                       path, (0, 1)).stdout.splitlines()
+
+    keys = fields("--local", "--no-includes")
+    prefix = f"remote.{row.remote}."
+    allowed = {prefix + "promisor", prefix + "partialclonefilter", "extensions.partialclone"}
+    if (not keys or set(keys) - allowed or sorted(keys) != sorted(fields())
+            or len(keys) != len(set(keys)) or not partial_clone(path)
+            or config(path, "extensions.partialclone") not in ("", row.remote)):
+        raise SyncError("Нужен один источник частичной копии в локальной .git/config. Настройки не изменены.")
+    return (dot / "config").read_bytes(), keys
+
+
+def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
+    """Фиксируем содержимое, тип и права файлов. Символические ссылки не раскрываем."""
+    result = {}
+
+    def visit(folder: Path) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                item = folder / entry.name
+                rel = item.relative_to(path)
+                if not include_objects and rel == Path(".git/objects"):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                mode = info.st_mode
+                if stat.S_ISLNK(mode):
+                    if rel.parts[0] == ".git":
+                        raise SyncError(f"Ссылка внутри базы Git — {rel}. Нужна ручная проверка.")
+                    value = os.readlink(item)
+                elif stat.S_ISDIR(mode):
+                    if entry.name.casefold() == ARCHIVE and rel.parts[0] != ".git":
+                        raise SyncError(f"В проекте есть папка {rel}. Резервирование остановлено до входа в archive.")
+                    value = None
+                    visit(item)
+                elif stat.S_ISREG(mode):
+                    digest = hashlib.sha256()
+                    with item.open("rb") as src:
+                        for block in iter(lambda: src.read(1024 * 1024), b""):
+                            digest.update(block)
+                    value = digest.digest()
+                else:
+                    raise SyncError(f"Нельзя сохранить специальный файл {rel}. Закройте приложение и повторите.")
+                result[rel] = (mode, info.st_size if stat.S_ISREG(mode) else 0, value)
+
+    visit(path)
+    return result
+
+
+def backup_for_conversion(path: Path, destination: Path, snapshot: dict) -> None:
+    """Копия находится вне дерева проектов. Не объединяем её с существующей папкой."""
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=False)
+    needed = sum(size for _, size, _ in snapshot.values())
+    if shutil.disk_usage(destination.parent).free < needed:
+        raise SyncError("Недостаточно свободного места для полной резервной копии.")
+    pending = destination.parent / ".incomplete"
+    say(f"  Сохраняю файлы и .git в {destination}…", "muted")
+    shutil.copytree(path, pending, symlinks=True)
+    if project_snapshot(pending) != snapshot:
+        raise SyncError("Копия не совпадает с исходными файлами. Преобразование отменено.")
+    pending.rename(destination)
+    say(f"  ✓ Резервная копия проверена — {destination}", "ok")
+
+
+def replace_local_config(path: Path, expected: bytes, replacement: bytes) -> None:
+    """Обновляем весь файл одним переименованием и соблюдаем блокировку Git."""
+    target = path / ".git/config"
+    lock = target.with_name("config.lock")
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(replacement)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if target.is_symlink() or target.read_bytes() != expected:
+            raise SyncError("Конфигурация изменилась в другом процессе. Перезапись отменена.")
+        shutil.copymode(target, lock)
+        os.replace(lock, target)
+    except BaseException:
+        lock.unlink(missing_ok=True)
+        raise
+
+
+def renamed_origin(row: Repo) -> bool:
+    # Разные имена локальной папки и репозитория сами по себе ничего не означают.
+    return (OWNER == "rvburov" and row.remote == "origin"
+            and scoped_id(row.remote_identity) and scoped_id(row.identity)
+            and row.remote_identity != row.identity)
+
+
+def origin_config(row: Repo, expected: str) -> tuple[bytes, dict[str, str]]:
+    """Проверяем и локальные значения, и реальные адреса после правил подстановки Git."""
+    path = Path(row.path)
+    dot = path / ".git"
+    target = dot / "config"
+    if (path.resolve() != path or in_archive(path) or not dot.is_dir() or dot.is_symlink()
+            or archived_git_dir(path) or target.is_symlink() or not target.is_file()
+            or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
+            or Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != dot):
+        raise SyncError("Нужна основная папка проекта с собственной .git/config вне archive.")
+    original = target.read_bytes()
+
+    def values(key: str, *options: str) -> list[str]:
+        raw = command(["config", *options, "--null", "--get-all", key], path, (0, 1)).stdout
+        return raw.removesuffix("\0").split("\0") if raw else []
+
+    urls = {}
+    for key in ("remote.origin.url", "remote.origin.pushurl"):
+        local = values(key, "--local", "--no-includes")
+        if local != values(key) or len(local) > 1:
+            raise SyncError(f"У {key} несколько значений или адрес задан вне .git/config.")
+        if local:
+            url = local[0]
+            if (not url.isprintable() or github_id(url) != expected
+                    or ("://" in url and "@" in urlsplit(url).netloc
+                        and not url.startswith("ssh://git@"))):
+                raise SyncError(f"У {key} другой репозиторий или нестандартный адрес. Изменение отменено.")
+            urls[key] = url
+    if "remote.origin.url" not in urls:
+        raise SyncError("В .git/config не найден локальный адрес origin.")
+    for push in (False, True):
+        key = "remote.origin.pushurl" if push and "remote.origin.pushurl" in urls else "remote.origin.url"
+        if remote_urls(path, "origin", push) != [urls[key]]:
+            raise SyncError("Git подменяет адрес origin. Проверьте правила insteadOf и pushInsteadOf.")
+    check_destination(path, "origin", expected, push=True)
+    return original, urls
+
+
+@dataclass
+class MaintenancePlan:
+    row: Repo
+    original: bytes = field(repr=False)
+    before: dict[str, str] = field(default_factory=dict)
+    after: dict[str, str] = field(default_factory=dict)
+    keys: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
+    destination: Path | None = None
+
+    def check_state(self, settings: Settings) -> None:
+        if load_settings() != settings:
+            raise SyncError("Настройки скрипта изменились. Выберите пункт 8.")
+        if self.before and origin_config(self.row, self.row.remote_identity) != (self.original, self.before):
+            raise SyncError("Адреса или настройки Git изменились. Выберите пункт 8.")
+        if self.keys and conversion_config(self.row) != (self.original, self.keys):
+            raise SyncError("Настройки частичной копии изменились. Выберите пункт 8.")
+
+
+def new_origin_urls(row: Repo, meta: dict, before: dict[str, str]) -> dict[str, str]:
+    path = Path(row.path)
+    canonical = str(meta.get("full_name", row.identity))
+    if canonical.lower() != row.identity:
+        raise SyncError("Имена в отчёте и в данных GitHub различаются. Выберите пункт 8.")
+    after = {}
+    for key, url in before.items():
+        # Заменяем только owner/name. Протокол, SSH-псевдоним, порт и суффикс сохраняются.
+        bare = url.rstrip("/").removesuffix(".git")
+        if not bare.lower().endswith(row.remote_identity):
+            raise SyncError("Не удалось однозначно выделить старое имя в адресе origin.")
+        new = bare[:-len(row.remote_identity)] + canonical + url[len(bare):]
+        if github_id(new) != row.identity or git(path, "ls-remote", "--get-url", new) != new:
+            raise SyncError("Не удалось подтвердить новый адрес. Настройки origin не изменены.")
+        after[key] = new
+    return after
+
+
+def check_backup_path(destination: Path, root: Path, path: Path) -> None:
+    base = Path.home() / "GitHubSync-Backups" / OWNER
+    if (destination.parent.parent != base or destination.resolve() != destination
+            or in_archive(destination) or destination.is_relative_to(root) or destination.is_relative_to(path)):
+        raise SyncError("Резерв должен находиться вне проектов и archive, без перенаправления пути.")
+
+
+def maintenance_actions(row: Repo, mode: str) -> tuple[bool, bool]:
+    """В общем списке проект появляется один раз, даже если нужны оба действия."""
+    return (mode in {"origin", "both"} and renamed_origin(row),
+            mode in {"full", "both"} and PARTIAL in row.blockers)
+
+
+def prepare_maintenance(row: Repo, mode: str, meta: dict, root: Path, settings: Settings) -> MaintenancePlan:
+    origin, full = maintenance_actions(row, mode)
+    identities = {row.remote_identity, row.identity}
+    if (not (origin or full) or row.readonly or row.errors or row.git_only or row.comparison != "git-refs"
+            or row.dirty is None or identities & settings.readonly
+            or (identities | {row.path}) & settings.excluded):
+        raise SyncError("Проект исключён, доступен только для проверки или проверен не полностью.")
+    if origin and row.remote_identity in settings.external:
+        raise SyncError("К старому имени привязана внешняя папка. Сначала снимите привязку в пункте 7.")
+    path = Path(row.path)
+    if full:
+        original, keys = conversion_config(row)
+        conversion_source(row, meta)
+        plan = MaintenancePlan(row, original, keys=keys, missing=missing_objects(path))
+        base = Path.home() / "GitHubSync-Backups" / OWNER
+        name = f"{row.identity.split('/')[1]}-{RUN_ID}-{uuid.uuid4().hex[:6]}"
+        plan.destination = base / name / path.name
+        check_backup_path(plan.destination, root, path)
+        if not origin:
+            return plan
+        current, before = origin_config(row, row.remote_identity)
+        if current != original:
+            raise SyncError("Настройки Git изменились во время проверки. Выберите пункт 8.")
+    else:
+        verify_source_identity(row, meta)
+        original, before = origin_config(row, row.remote_identity)
+        plan = MaintenancePlan(row, original)
+    plan.before = before
+    plan.after = new_origin_urls(row, meta, before)
+    return plan
+
+
+def show_maintenance(plan: MaintenancePlan) -> None:
+    row = plan.row
+    say(f"\n  {row.identity}   •   {row.path}", "title")
+    for key, url in plan.before.items():
+        label = "origin" if len(plan.before) == 1 else (
+            "origin для отправки" if key.endswith(".pushurl") else "origin для получения")
+        say(f"    {label}   {url} → {plan.after[key]}", "incoming")
+    if plan.destination:
+        say(f"    Полная копия. Не хватает объектов Git — {len(plan.missing)}. "
+            f"Файлов с локальными правками — {len(row.dirty)}.")
+        show_working_files(row, limit=4)
+        if not plan.missing:
+            say("    Все объекты уже есть. Загружать историю не потребуется.", "muted")
+        say(f"    Резерв всей папки, включая .git и игнорируемые файлы — {plan.destination}", "title")
+        if not plan.after and row.identity != row.remote_identity:
+            say(f"    Старый адрес {row.remote} останется прежним.", "warning")
+    elif PARTIAL in row.blockers:
+        say("    Копия останется частичной.", "muted")
+
+
+def finish_maintenance(plan: MaintenancePlan, expected: dict | None) -> None:
+    """Сохраняем оба изменения одной заменой .git/config после проверки резерва и загрузки."""
+    row, original = plan.row, plan.original
+    path = Path(row.path)
+    with tempfile.TemporaryDirectory(prefix="github-sync-config-") as folder:
+        draft = Path(folder) / "config"
+        draft.write_bytes(original)
+        for key, new in plan.after.items():
+            git(path, "config", "--file", str(draft), "--no-includes", "--fixed-value",
+                "--replace-all", key, new, plan.before[key])
+        for key in plan.keys:
+            git(path, "config", "--file", str(draft), "--no-includes", "--unset-all", key)
+        updated = draft.read_bytes()
+    if not updated or updated == original:
+        raise SyncError("Не удалось подготовить новую конфигурацию Git.")
+    replace_local_config(path, original, updated)
+    try:
+        if plan.after and origin_config(row, row.identity) != (updated, plan.after):
+            raise SyncError("После записи адреса origin не совпали с подтверждёнными.")
+        if expected is not None:
+            if partial_clone(path) or missing_objects(path):
+                raise SyncError("Git всё ещё показывает частичную копию или пропуски в истории.")
+            git(path, "fsck", "--full", "--no-dangling", "--no-progress")
+            after = project_snapshot(path, include_objects=False)
+            if after.pop(Path(".git/config"), None) is None or after != expected:
+                raise SyncError("Изменились файлы, индекс или ссылки Git. Проверьте проект и резервную копию.")
+        if (path / ".git/config").read_bytes() != updated:
+            raise SyncError("Во время проверки изменилась конфигурация Git.")
+    except BaseException:
+        try:
+            replace_local_config(path, updated, original)
+            say("  Возвращена прежняя конфигурация Git.", "warning")
+        except (OSError, SyncError) as exc:
+            say(f"  ! Не удалось вернуть настройки Git. Проверьте .git/config — {exc}", "error")
+        raise
+
+
+def apply_maintenance(plan: MaintenancePlan, meta: dict, root: Path, settings: Settings, record: dict) -> None:
+    row = plan.row
+    path = Path(row.path)
+    plan.check_state(settings)
+    if plan.destination is None:
+        verify_source_identity(row, meta)
+        plan.check_state(settings)
+        finish_maintenance(plan, None)
+        return
+
+    destination, missing = plan.destination, plan.missing
+    check_backup_path(destination, root, path)
+    say("  Проверяю содержимое папки перед копированием…", "muted")
+    snapshot = project_snapshot(path)
+    check_backup_path(destination, root, path)
+    backup_for_conversion(path, destination, snapshot)
+    record["backup"] = str(destination)
+    if (destination / ".git/config").read_bytes() != plan.original:
+        raise SyncError("Настройки Git изменились при резервировании.")
+    expected = {k: v for k, v in snapshot.items() if k.parts[:2] != (".git", "objects")}
+    del snapshot
+    plan.check_state(settings)
+    source = conversion_source(row, meta)
+    if missing_objects(path) != missing:
+        raise SyncError("Набор объектов изменился после просмотра плана. Повторите проверку.")
+    # Пустой stdin мог бы включить обычный fetch. Передаём только проверенные OID.
+    for start in range(0, len(missing), 1000):
+        batch = missing[start:start + 1000]
+        say(f"  Загрузка объектов {start + 1}–{start + len(batch)} из {len(missing)}…", "incoming")
+        check_destination(path, row.remote, row.remote_identity)
+        command(["-c", "http.followRedirects=false", "-c", "fetch.negotiationAlgorithm=noop",
+                 "fetch", "--no-filter", "--stdin", "--refmap=", "--no-tags", "--no-prune",
+                 "--no-prune-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                 "--no-auto-maintenance", "--no-write-commit-graph", source],
+                path, input_text="\n".join(batch) + "\n")
+    remaining = missing_objects(path)
+    if remaining:
+        raise SyncError(f"Не удалось получить все объекты. Осталось {len(remaining)}. Фильтр сохранён.")
+    say("  Проверяю файлы, ветки и целостность базы Git…", "muted")
+    if project_snapshot(path, include_objects=False) != expected:
+        raise SyncError("Рабочие файлы или служебные данные изменились во время загрузки. Фильтр сохранён.")
+    plan.check_state(settings)
+    expected.pop(Path(".git/config"))
+    finish_maintenance(plan, expected)
 
 
 def cleanup_refs(paths: list[Path]) -> list[str]:
@@ -2024,9 +3217,22 @@ class Session:
     notices: list[str] = field(default_factory=list)
     plain: list[str] = field(default_factory=list)
     suppressed: set[str] = field(default_factory=set)
+    force_git: bool = False
+    interactive: bool = False
+    mode: str = "git"
+    mode_reason: str = ""
+
+    @property
+    def git_only(self) -> bool:
+        return self.mode == "git"
+
+    @property
+    def authenticated(self) -> bool:
+        return SSH_ACTIVE is not None and SSH_ACTIVE.owner == OWNER
 
     def inspect(self, path: Path) -> Repo:
-        row = inspect_repo(path, self.catalog, len(self.cleanup), self.cleanup, self.settings)
+        row = inspect_repo(path, self.catalog if self.authenticated else None, len(self.cleanup), self.cleanup, self.settings,
+                           git_only=self.git_only)
         row.readonly = row.identity in self.settings.readonly
         row.ignored = list(self.settings.ignored.get(row.identity, []))
         if row.identity in self.settings.excluded:
@@ -2037,16 +3243,23 @@ class Session:
         archived: set[str] = set()
         paths, self.notices, plain = discover(self.root, self.depth, archived)
         paths, self.plain, self.suppressed = apply_settings(self.settings, paths, plain, self.notices)
-        try:
-            self.catalog = inventory()
-        except SyncError as exc:
-            self.catalog = None
-            reason = str(exc)
-            if "gh auth login" in reason or "GH_TOKEN" in reason:
-                reason = f"Войдите в GitHub CLI как {OWNER} командой gh auth login --hostname github.com"
-            elif not shutil.which("gh"):
-                reason = "Не найден GitHub CLI (gh)."
-            self.notices.append(f"Сравнение с GitHub не выполнено. {reason}")
+        # Каталог API и список проверенных через Git адресов — разные источники.
+        # При каждом обновлении начинаем с пустого списка, включая смену режима.
+        self.catalog = {}
+        self.missing = {}
+        ssh_error = start_ssh(interactive=self.interactive)
+        if ssh_error:
+            self.notices.append(ssh_error)
+            if not self.interactive:
+                say(f"  ! {ssh_error}", "error")
+        self.catalog, self.mode_reason = open_catalog(self.force_git or bool(ssh_error))
+        self.mode = API_MODE
+        if ssh_error:
+            self.mode_reason = ssh_error
+        elif self.mode_reason:
+            say(f"  {self.mode_reason}", "muted")
+        if self.mode == "public":
+            say("  Git по SSH. Открытый каталог GitHub читается без авторизации.", "muted")
         self.rows = []
         interactive = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
         width = max(1, min(shutil.get_terminal_size().columns - 1, 80))
@@ -2057,13 +3270,27 @@ class Session:
                     progress = f"  Проверка {i}/{len(paths)}   {name}"
                     print("\r" + progress[:width].ljust(width), end="", flush=True)
                 row = self.inspect(path)
-                if row.identity not in self.settings.excluded:
+                if (row.identity not in self.settings.excluded
+                        and (row.identity or row.unlinked or row.errors)):
                     self.rows.append(row)
         finally:
             if interactive and paths:
                 print("\r" + " " * width + "\r", end="", flush=True)
-        visible = {k: v for k, v in (self.catalog or {}).items() if k not in self.suppressed}
-        self.missing = github_only(self.rows, visible, archived, self.notices)
+        if not self.git_only:
+            visible = {k: v for k, v in self.catalog.items() if k not in self.suppressed and not v.get("git_only")}
+            self.missing = github_only(self.rows, visible, archived, self.notices)
+        if self.authenticated:
+            seen = {r.identity for r in self.rows} | {r.remote_identity for r in self.rows}
+            for identity in sorted(self.settings.known - seen - self.suppressed - self.settings.excluded):
+                if identity in self.catalog or identity.split("/")[1].casefold() in archived:
+                    continue
+                try:
+                    heads, _ = fetch_ssh_refs(identity)
+                except SyncError as exc:
+                    self.notices.append(f"Не подтверждён SSH-адрес {identity}. {exc}")
+                    continue
+                self.catalog[identity] = {"full_name": identity, "git_only": True}
+                self.missing[identity] = heads
 
     def refresh_working_files(self) -> None:
         """Обновляем локальные файлы; сетевой снимок коммитов не пересчитывается."""
@@ -2115,7 +3342,8 @@ class Session:
 
     def show(self) -> None:
         self.refresh_working_files()
-        show_report(self.rows, self.catalog, self.plain, self.notices, self.missing, self.suppressed)
+        show_report(self.rows, self.catalog if self.authenticated else None, self.plain, self.notices, self.missing, self.suppressed,
+                    git_only=self.git_only, public_only=self.mode == "public")
 
     def reasons(self, row: Repo) -> list[str]:
         reasons = sync_reasons(row, sum(r.identity == row.identity for r in self.rows))
@@ -2156,13 +3384,63 @@ class Session:
         self.scan()
 
     def eligible(self) -> list[tuple[Repo, Branch]]:
-        return [(r, b) for r in self.rows if (b := active_branch(r)) and b.state == "behind"
-                and b.remote and not self.reasons(r)]
+        return [(r, b) for r, b in self.incoming() if b.remote and not self.reasons(r)]
+
+    def incoming(self) -> list[tuple[Repo, Branch]]:
+        return [(row, b) for row in self.rows if (b := active_branch(row)) and b.state == "behind"]
+
+    def overview(self) -> None:
+        incoming = self.incoming()
+        ready = {r.path for r, _ in self.eligible()}
+        dirty = [r for r in self.rows if r.dirty]
+        ahead = sum(b.state == "ahead" for r in self.rows if (b := active_branch(r)))
+        say(f"\n  С привязкой — {sum(bool(r.identity) for r in self.rows)}   ↓ GitHub впереди — {len(incoming)}   ↑ Локально впереди — {ahead}", "title")
+        for row, b in incoming[:6]:
+            why = []
+            if row.path not in ready:
+                if PARTIAL in row.blockers:
+                    why.append("частичная копия")
+                if SUBMODULES in row.blockers or any(".gitmodules" in x for x in row.blockers):
+                    why.append("подмодули")
+                if row.remote_identity and row.remote_identity != row.identity:
+                    why.append("старый адрес")
+                if row.dirty:
+                    why.append("правки в файлах")
+                if row.readonly:
+                    why.append("только проверка")
+                if not why:
+                    why.append("причина в пункте 1")
+            action = "в плане" if row.path in ready else "пропуск — " + ", ".join(why)
+            count = commit_number(b.behind) if b.behind else "GitHub впереди"
+            say(f"    {Path(row.path).name} / {b.name}   ↓ {count}   {action}",
+                "warning" if why else "ok")
+        if len(incoming) > 6:
+            say(f"    Ещё проектов — {len(incoming) - 6}. Список в пункте 1.", "muted")
+        say(f"  Правки вне коммитов   •   проектов — {len(dirty)}   •   файлов — {sum(len(r.dirty) for r in dirty)}", "title")
+        for row in dirty[:6]:
+            names = ", ".join(line[3:] for line in row.dirty[:3])
+            more = f"   (+{len(row.dirty) - 3})" if len(row.dirty) > 3 else ""
+            say(f"    {Path(row.path).name}   →   {names}{more}", "local")
+        if len(dirty) > 6:
+            say(f"    Ещё проектов — {len(dirty) - 6}. Список в пункте 2.", "muted")
+        if any(r.comparison == "stale" for r in self.rows):
+            say("  ! После проверки сменились ветки или коммиты. Повторите проверку в пункте 8.", "warning")
 
     def batch(self) -> None:
         items = self.eligible()
+        ready = {r.path for r, _ in items}
+        skipped = [(r, b) for r, b in self.incoming() if r.path not in ready]
+        if skipped:
+            section(f"ПОЧЕМУ ОБНОВЛЕНИЕ ПРОПУЩЕНО — {len(skipped)}")
+            for row, b in skipped:
+                say(f"  {Path(row.path).name} / {b.name}   ↓ {branch_summary(b)}", "warning")
+                wrapped(" ".join(self.reasons(row)) or "Не удалось проверить коммит на GitHub.", "muted")
+            say("  В пункте 2 можно посмотреть файлы и сравнить коммиты на GitHub.", "local")
         if not items:
-            say("  Нет чистых текущих веток, которые можно просто обновить с GitHub.", "ok")
+            if skipped:
+                say("  Все отстающие ветки пропущены. Файлы не изменялись.", "warning")
+            else:
+                say("  Среди проверенных текущих веток нет отстающих для обновления.", "muted")
             return
         section("ПЛАН ОБНОВЛЕНИЯ ТЕКУЩИХ ВЕТОК")
         for i, (row, branch) in enumerate(items, 1):
@@ -2292,6 +3570,7 @@ class Session:
         entries += [(("readonly", k, ""), f"Только проверка   {k}") for k in sorted(settings.readonly)]
         entries += [(("excluded", k, ""), f"Исключён из проверки   {k}") for k in sorted(settings.excluded)]
         entries += [(("ignored", k, b), f"Скрыта ветка GitHub   {k} / {b}") for k in settings.ignored for b in settings.ignored[k]]
+        entries += [(("known", k, ""), f"Запомненный адрес SSH   {k}") for k in sorted(settings.known)]
         say(f"  {SETTINGS_PATH}", "muted")
         item = pick("Какую настройку отменить?", entries)
         if not item:
@@ -2309,8 +3588,31 @@ class Session:
             getattr(settings, group).remove(key)
         self.save(settings)
 
+    def add_ssh_project(self) -> None:
+        value = prompt(f"Введите {OWNER}/проект или SSH-адрес GitHub, Enter — назад")
+        if not value:
+            return
+        identity = value.lower() if scoped_id(value.lower()) else github_id(value)
+        if not identity or not scoped_id(identity):
+            raise SyncError(f"Укажите репозиторий владельца {OWNER}.")
+        archived: set[str] = set()
+        discover(self.root, self.depth, archived)
+        if identity.split("/")[1].casefold() in archived or identity in self.settings.excluded or identity in self.suppressed:
+            raise SyncError("Проект исключён из проверки или совпадает по имени с папкой в archive.")
+        if identity in self.settings.known:
+            say("  Адрес уже сохранён. Пункт 8 повторит проверку.", "muted")
+            return
+        heads, _ = fetch_ssh_refs(identity)
+        if confirm(f"Найдено веток — {len(heads)}. Запомнить {identity} для проверки без скачивания?"):
+            settings = deepcopy(self.settings)
+            settings.known.add(identity)
+            self.save(settings)
+
     def missing_menu(self) -> None:
-        choices = [(("github", k), f"На GitHub   {k}") for k in self.missing]
+        choices = []
+        if self.authenticated:
+            choices.append((("known", ""), "Добавить проект по SSH-адресу без скачивания"))
+        choices += [(("github", k), f"На GitHub   {k}") for k in self.missing]
         choices += [(("local", r.path), f"Без remote   {r.path}") for r in self.rows if r.unlinked]
         choices += [(("plain", p), f"Без Git   {p}") for p in self.plain if not Path(p).name.startswith(".")]
         if self.clone_candidates():
@@ -2319,6 +3621,9 @@ class Session:
         if not item:
             return
         kind, key = item
+        if kind == "known":
+            self.add_ssh_project()
+            return
         if kind == "clone-many":
             self.clone_many()
             return
@@ -2334,7 +3639,9 @@ class Session:
             if heads:
                 choices.append(("heads", f"Показать ветки GitHub ({len(heads)})"))
         elif kind == "local":
-            choices = [("private", "Создать пустой приватный репозиторий и добавить origin")]
+            choices = []
+            if not attachable:
+                say("  Для привязки нужен доступный проект на GitHub без локальной копии.", "muted")
             if attachable:
                 choices.append(("attach", f"Добавить origin существующего репозитория {OWNER}"))
         else:
@@ -2372,13 +3679,134 @@ class Session:
             target = pick("Какой репозиторий связать?", [(k, k) for k in attachable])
             if target:
                 self.change(action, target, lambda: attach_project(Path(key), target))
-        elif action == "private":
-            name = prompt(f"Имя нового репозитория {OWNER}/… , Enter — назад")
-            if name and name != "0":
-                identity = f"{OWNER}/{name}".lower()
-                if identity in self.catalog or identity in self.settings.excluded:
-                    raise SyncError("Такой проект уже есть на GitHub или исключён из проверки.")
-                self.change(action, identity, lambda: create_private(Path(key), name))
+
+    def maintenance_candidates(self, only: Repo | None = None) -> list[Repo]:
+        if not self.authenticated or OWNER != "rvburov" or not self.catalog:
+            return []
+        return sorted((row for row in self.rows
+                       if (only is None or row is only) and row.identity in self.catalog and not row.git_only
+                       and scoped_id(row.identity) and scoped_id(row.remote_identity)
+                       and not row.readonly and row.remote_identity not in self.settings.readonly
+                       and any(maintenance_actions(row, "both"))),
+                      key=lambda row: (row.identity, row.path))
+
+    def maintenance(self, only: Repo | None = None) -> None:
+        candidates = self.maintenance_candidates(only)
+        if not candidates:
+            say("  Нет доступных проектов. Для пункта 10 нужен подтверждённый ID из открытого каталога GitHub.", "muted")
+            return
+        counts = {mode: sum(any(maintenance_actions(r, mode)) for r in candidates)
+                  for mode in ("origin", "full", "both")}
+        while True:
+            mode = menu(f"ОБСЛУЖИВАНИЕ   /   {only.identity if only else OWNER}", [
+                ("origin", f"Обновить адреса origin после переименования ({counts['origin']})"),
+                ("full", f"Преобразовать частичные копии в полные с резервом ({counts['full']})"),
+                ("both", f"Оба действия по необходимости, с резервом при преобразовании ({counts['both']})"),
+            ])
+            if not mode:
+                return
+            items = [r for r in candidates if any(maintenance_actions(r, mode))]
+            if not items:
+                say("  Для этого действия подходящих проектов нет.", "muted")
+                continue
+            if only is not None:
+                selected = items
+                break
+            section("ВЫБЕРИТЕ ПРОЕКТЫ")
+            for number, row in enumerate(items, 1):
+                origin, full = maintenance_actions(row, mode)
+                labels = []
+                if origin:
+                    labels.append(f"origin {row.remote_identity} → {row.identity}")
+                if full:
+                    labels.append("полная копия с резервом")
+                say(f"  {number}.  {row.identity}   •   {'   +   '.join(labels)}")
+                say(f"      {row.path}", "muted")
+            while True:
+                try:
+                    answer = prompt("Номер, список (1,3), диапазон (1-4), 1-3,5 или «все». Enter или 0 — назад")
+                    if answer.casefold() in {"все", "всё", "all", "*"}:
+                        selected = items
+                    else:
+                        numbers = parse_project_numbers(answer, len(items))
+                        selected = [items[n - 1] for n in numbers]
+                    break
+                except SyncError as exc:
+                    say("  " + str(exc), "warning")
+            if selected:
+                break
+
+        section("ПРОВЕРКА ВЫБРАННЫХ ПРОЕКТОВ")
+        plans = []
+        for index, row in enumerate(selected, 1):
+            say(f"  [{index}/{len(selected)}] {row.identity}", "muted")
+            try:
+                if sum(r.identity == row.identity for r in self.rows) != 1:
+                    raise SyncError("Найдено несколько локальных копий. Проверьте привязки в пункте 5.")
+                plan = prepare_maintenance(row, mode, self.catalog[row.identity], self.root, self.settings)
+            except (OSError, SyncError) as exc:
+                say(f"  ! Пропуск {row.identity} — {exc}", "warning")
+                self.results.append({"action": "maintenance", "repo": row.identity, "path": row.path,
+                                     "result": "error", "error": clean_text(str(exc))})
+                continue
+            plans.append(plan)
+        if not plans:
+            say("  Нет проектов для выполнения. Ничего не изменено.", "warning")
+            return
+        section(f"ПЛАН ОБСЛУЖИВАНИЯ   /   {len(plans)} из {len(selected)}")
+        for plan in plans:
+            show_maintenance(plan)
+        if any(plan.destination for plan in plans):
+            say("\n  Резерв создаётся до изменений для каждой преобразуемой копии. "
+                "Он может содержать секреты. Не публикуйте его.", "warning")
+        say("  Рабочие файлы, ветки, теги и имена папок сохраняются. Отправки на GitHub нет.")
+        say("  До завершения не меняйте файлы и не запускайте Git. Ошибка одного проекта не отменяет остальные.")
+        if not confirm(f"Выполнить показанный план? Проектов — {len(plans)}."):
+            say("  План отменён. Ничего не изменено.", "muted")
+            return
+
+        done = 0
+        for index, plan in enumerate(plans, 1):
+            row = plan.row
+            say(f"\n  [{index}/{len(plans)}] {row.identity}", "title")
+            actions = []
+            if plan.after:
+                actions.append("update-origin")
+            if plan.destination:
+                actions.append("complete-history")
+            record = {"action": "+".join(actions), "repo": row.identity,
+                      "path": row.path, "result": "interrupted"}
+            if plan.after:
+                record["previous_repo"] = row.remote_identity
+            self.results.append(record)
+            try:
+                apply_maintenance(plan, self.catalog[row.identity], self.root, self.settings, record)
+            except (OSError, SyncError) as exc:
+                record.update(result="error", error=clean_text(str(exc)))
+                say(f"  ! {row.identity} — {exc}", "error")
+                if record.get("backup"):
+                    say(f"  Резервная копия — {record['backup']}", "warning")
+                row.comparison = "stale"
+                row.errors.append("После ошибки обслуживания повторите проверку в пункте 8.")
+                continue
+            record["result"] = "done"
+            done += 1
+            if plan.after:
+                say("  ✓ Адрес origin обновлён.", "ok")
+            if plan.destination:
+                say("  ✓ Копия полная. Локальные файлы, индекс, ветки и теги сохранены.", "ok")
+            try:
+                updated = self.inspect(Path(row.path))
+                self.rows[self.rows.index(row)] = updated
+                for error in updated.errors:
+                    say(f"  ! Повторная проверка — {error}", "error")
+            except (OSError, SyncError) as exc:
+                row.comparison = "stale"
+                row.errors.append(f"Повторная проверка не завершена. Выберите пункт 8. {exc}")
+                say(f"  ! {row.errors[-1]}", "error")
+        say(f"\n  Обслуживание завершено. Успешно — {done} из {len(selected)}. "
+            f"Пропущено при проверке — {len(selected) - len(plans)}. Ошибок выполнения — {len(plans) - done}.",
+            "ok" if done == len(selected) else "warning")
 
     def projects(self, branches: bool) -> None:
         def label(row: Repo) -> str:
@@ -2387,15 +3815,21 @@ class Session:
             if row.dirty:
                 summary += f"   • изменённых файлов {len(row.dirty)}"
             if self.reasons(row):
-                summary += "   [только просмотр]"
+                summary += "   [изменение веток отключено]"
             name = row.identity or Path(row.path).name
             if sum(r.identity == row.identity for r in self.rows) > 1:
                 name += f" ({row.path})"
             return f"{name}   {summary}"
 
+        def order(pair):
+            row, text = pair
+            b = active_branch(row)
+            group = 0 if row.dirty else 1 if b and b.state != "equal" else 2
+            return (0 if branches else group, text.casefold())
+
         options = [(r, label(r)) for r in self.rows if r.identity or r.unlinked]
-        row = pick("Ветки по проектам" if branches else "Выберите проект",
-                   sorted(options, key=lambda pair: pair[1].casefold()))
+        row = pick("Ветки по проектам" if branches else "Выберите проект · сначала с правками",
+                   sorted(options, key=order))
         if not row:
             return
         if branches:
@@ -2407,9 +3841,14 @@ class Session:
                 say("  ! " + error, "error")
             reasons = self.reasons(row)
             if reasons:
-                wrapped("  Изменения отключены. " + " ".join(reasons), "warning")
+                wrapped("  Изменение веток отключено. " + " ".join(reasons), "warning")
             b = active_branch(row)
             choices = []
+            if self.maintenance_candidates(row):
+                choices.append(("maintenance", "Обслуживание проекта — origin и полная копия"))
+            if row.dirty:
+                show_working_files(row, limit=4)
+                choices.append(("files", f"Локальные правки — файлы и различия ({len(row.dirty)})"))
             if b:
                 show_status(b.state, branch_summary(b), f"  * {b.name}  ")
                 if not reasons and b.state in SYNC_ACTIONS:
@@ -2422,12 +3861,21 @@ class Session:
             choices += [("detail", "Подробный отчёт по проекту"), ("folder", "Открыть папку проекта")]
             if row.identity:
                 mode = "Снять ограничение «только проверка»" if row.readonly else "Оставить только проверку"
-                choices += [("github", "Открыть на GitHub"), ("mode", mode)]
+                if (b and b.state == "behind" and b.remote and b.local and scoped_id(row.identity)
+                        and row.identity in self.catalog):
+                    choices.append(("compare", "Открыть сравнение коммитов на GitHub"))
+                else:
+                    choices.append(("github", "Открыть на GitHub"))
+                choices.append(("mode", mode))
             if row.unlinked:
                 say("  Добавить связь с GitHub можно в главном меню, пункт 4.", "muted")
             choices.append(("exclude", "Исключить из проверок"))
-            action = menu(row.identity or Path(row.path).name, choices)
-            if action == "detail":
+            action = menu(row.identity or Path(row.path).name, choices, size=11)
+            if action == "files":
+                self.local_changes(row)
+            elif action == "compare":
+                webbrowser.open(f"https://github.com/{row.identity}/compare/{b.local}...{b.remote}")
+            elif action == "detail":
                 for note in row.notes:
                     say(note, "muted")
                 show_local(row)
@@ -2438,7 +3886,9 @@ class Session:
             elif action == "view":
                 self.view(row, b)
             else:
-                if action == "branches":
+                if action == "maintenance":
+                    self.maintenance(row)
+                elif action == "branches":
                     self.branches(row)
                 elif action == "tags":
                     self.tags(row)
@@ -2465,7 +3915,7 @@ class Session:
 
     def branch_menu(self, row: Repo, b: Branch) -> None:
         meta = self.catalog.get(row.identity, {})
-        default = meta.get("default_branch")
+        default = meta.get("default_branch") if self.authenticated and not row.git_only else None
         reasons = self.reasons(row)
         if reasons:
             wrapped("  Изменения отключены. " + " ".join(reasons), "warning")
@@ -2516,6 +3966,32 @@ class Session:
                             lambda: merge_into(row, b, target, remote), row)
 
     @staticmethod
+    def local_changes(row: Repo) -> None:
+        section(f"ЛОКАЛЬНЫЕ ПРАВКИ   /   {row.path}")
+        show_working_files(row)
+        entries = row.dirty or []
+        if any(line.startswith("?? ") for line in entries):
+            say("  Файлы вне Git ещё не отслеживаются. Сравнивать их с коммитом пока нельзя.", "muted")
+        if any(line.startswith("?? ") and Path(line[3:]).name == ".DS_Store" for line in entries):
+            say("  .DS_Store хранит настройки Finder. Его можно исключить локально, добавив "
+                "строку .DS_Store в .git/info/exclude этого проекта.", "muted")
+        tracked = [line for line in entries if not line.startswith("?? ")]
+        if not tracked:
+            return
+        choices = [("stat", "Статистика по отслеживаемым файлам"), ("diff", "Показать изменения по строкам")]
+        while True:
+            action = menu("Просмотр без изменений", choices)
+            if not action:
+                return
+            flags = ["--stat"] if action == "stat" else []
+            for column, args, title in [(0, ["--cached"], "В индексе · подготовлено к коммиту"),
+                                        (1, [], "В рабочей папке · вне индекса")]:
+                if any(line[column] != " " for line in tracked):
+                    say(title, "title")
+                    result = git(Path(row.path), "diff", "--no-ext-diff", "--no-textconv", *args, *flags, "--")
+                    say(result or "Для этого состояния Git не вернул разницу. Обновите проверку в пункте 8.")
+
+    @staticmethod
     def view(row: Repo, b: Branch) -> None:
         path = Path(row.path)
         left, right = b.local, b.remote if row.fetched else ""
@@ -2534,7 +4010,7 @@ class Session:
         if left and left != right:
             choices += [("stat", "Какие файлы отличаются"), ("diff", "Показать различия по строкам")]
         if row.dirty and b.local and b.name == row.current:
-            choices.append(("work", "Правки отслеживаемых файлов относительно HEAD"))
+            choices.append(("work", "Локальные правки — файлы и различия"))
         while True:
             action = menu("Просмотр без изменений", choices)
             if not action:
@@ -2546,8 +4022,10 @@ class Session:
                         say(git(path, "log", "--no-show-signature", "--oneline", "-12", sha, "--"))
                     if b.local == b.remote:
                         break
+            elif action == "work":
+                Session.local_changes(row)
             else:
-                args = ["HEAD"] if action == "work" else [left, right]
+                args = [left, right]
                 if action == "stat":
                     args.insert(0, "--stat")
                 say(git(path, *diff, *args, "--") or "Содержимое отслеживаемых файлов совпадает.")
@@ -2582,7 +4060,7 @@ class Session:
                 return False
             assert_ready(row)
             ref = "refs/tags/" + name
-            actual = git(path, "-c", "http.followRedirects=false", "ls-remote", "--refs", "--tags", row.remote, ref)
+            actual = git(path, "-c", "http.followRedirects=false", "ls-remote", "--refs", "--tags", ssh_url(row.identity, path), ref)
             if actual.split() != [remote[name], ref]:
                 raise SyncError("Тег на GitHub изменился.")
             git(path, "update-ref", ref, remote[name], "")
@@ -2602,29 +4080,34 @@ class Session:
                     items.append(((row, b), f"{label} / {branch_label(row, b)}"))
         return items
 
-    def run(self) -> None:
+    def run(self, *, report_shown: bool = False) -> None:
         while self.catalog is not None:
-            self.refresh_working_files()
+            if not report_shown:
+                self.refresh_working_files()
+                self.overview()
+            report_shown = False
             conflicts = self.conflicts()
             orphan_count = len(self.missing) + sum(r.unlinked for r in self.rows)
             orphan_count += sum(not Path(p).name.startswith(".") for p in self.plain)
-            linked = [r for r in self.rows if r.identity]
-            ahead = sum(b.state == "ahead" for r in linked if (b := active_branch(r)))
-            say(f"\n  С привязкой — {len(linked)}   •   Локально впереди — {ahead}   •   "
-                f"С правками вне коммитов — {sum(bool(r.dirty) for r in self.rows)}", "title")
             if self.notices or any(r.errors for r in self.rows):
                 say("  ! Проверка неполная. Подробности в пункте 5.", "error")
-            choice = menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", [
-                ("batch", f"Безопасное обновление с GitHub — посмотреть план ({len(self.eligible())})"),
-                ("projects", "Выбрать проект вручную"),
+            choices = [
+                ("batch", f"Обновление с GitHub — план ({len(self.eligible())}) и причины пропуска"),
+                ("projects", "Выбрать проект и разобрать локальные правки"),
                 ("branches", "Управлять ветками"),
-                ("missing", f"Проекты без пары и папки без Git ({orphan_count})"),
-                ("report", "Подробный отчёт"),
+                ("missing", f"Проекты без пары и папки без Git ({orphan_count})"
+                            + (" • добавить SSH-адрес" if self.authenticated else "")),
+                ("report", "Показать последний отчёт без запроса к GitHub"),
                 ("conflicts", f"Расхождения и конфликты ({len(conflicts)})"),
                 ("settings", "Настройки и исключения"),
-                ("refresh", "Повторить проверку"),
-                ("clone", "Скачать несколько проектов с GitHub"),
-            ], "Выйти")
+                ("refresh", "Повторить проверку и показать полный отчёт"),
+            ]
+            if self.authenticated:
+                choices.append(("clone", "Скачать несколько проектов по SSH"))
+            if self.authenticated and OWNER == "rvburov":
+                count = len(self.maintenance_candidates())
+                choices.append(("maintenance", f"Обслуживание проектов — origin и частичные копии ({count})"))
+            choice = menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=10)
             if not choice:
                 return
             try:
@@ -2636,6 +4119,7 @@ class Session:
                     self.missing_menu()
                 elif choice == "report":
                     self.show()
+                    report_shown = True
                 elif choice == "conflicts":
                     item = pick("Расхождения и конфликты", conflicts)
                     if item:
@@ -2650,9 +4134,15 @@ class Session:
                 elif choice == "settings":
                     self.preferences()
                 elif choice == "refresh":
+                    self.settings = load_settings()
+                    show_scan_header(datetime.now().astimezone())
                     self.scan()
+                    self.show()
+                    report_shown = True
                 elif choice == "clone":
                     self.clone_many()
+                elif choice == "maintenance":
+                    self.maintenance()
             except (SyncError, OSError) as exc:
                 say(f"  ! {exc}", "error")
                 self.results.append({"action": choice, "result": "error", "error": clean_text(str(exc))})
@@ -2660,16 +4150,25 @@ class Session:
 
 def main() -> int:
     global TIMEOUT, NO_COLOR
-    parser = argparse.ArgumentParser(description="Проверка и интерактивная синхронизация проектов выбранного владельца GitHub", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="Инструкция и правила сохранности данных — в начале этого .py. Два режима: check и sync.")
-    parser.add_argument("command", choices=("check", "sync"))
+    parser = argparse.ArgumentParser(
+        description="В терминале без команды — выбор аккаунта GitHub, полный отчёт и меню.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Инструкция и правила сохранности данных — в начале файла.")
+    parser.add_argument("command", nargs="?", choices=("check", "sync"),
+                        help="check — только отчёт, sync — проверка и меню с краткой сводкой")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--owner", help="владелец GitHub; по умолчанию определяется по Git remote найденных проектов")
+    parser.add_argument("--owner", help="указать владельца GitHub и пропустить выбор аккаунта")
+    parser.add_argument("--no-gh", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--git-only", "--ssh-only", action="store_true",
+                        help="только SSH, без запроса открытого каталога GitHub")
     parser.add_argument("--depth", type=int, help="ограничить глубину поиска, по умолчанию без лимита")
     parser.add_argument("--timeout", type=int, default=120)
     parser.add_argument("--json", type=Path, dest="json_path")
     parser.add_argument("--no-color", action="store_true", help="отключить цвет и выделение текста")
     args = parser.parse_args()
     NO_COLOR = args.no_color
+    if args.no_gh:
+        say("GitHub CLI для работы скрипта не требуется.", "muted")
     if (args.depth is not None and args.depth < 1) or args.timeout < 1:
         parser.error("--depth и --timeout должны быть положительными")
     TIMEOUT = args.timeout
@@ -2683,56 +4182,75 @@ def main() -> int:
         parser.error("--root должен быть существующей папкой")
     if args.command == "sync" and not sys.stdin.isatty():
         parser.error("sync требует интерактивный терминал для выбора и подтверждения действий")
+    interactive = args.command == "sync" or (
+        args.command is None and sys.stdin.isatty() and sys.stdout.isatty())
     if not shutil.which("git"):
         parser.error("Нужен Git 2.38+")
     version = re.search(r"(\d+)\.(\d+)", command(["git", "--version"]).stdout)
     if not version or tuple(map(int, version.groups())) < (2, 38):
         parser.error("Требуется Git 2.38+ для безопасной проверки слияний")
     try:
-        configure_owner(args.owner if args.owner is not None else detect_owner(root, args.depth))
+        owner = args.owner
+        if owner is None and args.command is None and interactive:
+            owner = choose_owner(root, args.depth)
+            if not owner:
+                return 0
+        configure_owner(owner if owner is not None else detect_owner(root, args.depth))
+    except EOFError:
+        return 0
+    except KeyboardInterrupt:
+        say("\nПроверка отменена.")
+        return 130
     except SyncError as exc:
         parser.error(str(exc))
     cleanup_paths: list[Path] = []
     results = []
-    report = {"owner": OWNER, "root": str(root), "run": RUN_ID, "command": args.command,
-              "snapshot": "before_sync" if args.command == "sync" else "check", "results": results}
+    report = {"owner": OWNER, "root": str(root), "run": RUN_ID,
+              "command": "sync" if interactive else "check",
+              "snapshot": "before_sync" if interactive else "check", "results": results}
     exit_code = 0
     try:
-        started = datetime.now().astimezone().isoformat(timespec="seconds")
-        report["started_at"] = started
-        say(f"GitHub / {OWNER}    {started}", "title")
+        started = datetime.now().astimezone()
+        report["started_at"] = started.isoformat(timespec="seconds")
+        show_scan_header(started)
         say(f"Папка — {root}. Проекты в archive исключены.", "muted")
-        say("Владелец задан через --owner." if args.owner is not None
-            else "Владелец определён по Git remote. Для явного выбора: --owner ИМЯ.", "muted")
-        session = Session(root, args.depth, load_settings(), cleanup_paths, results)
+        if args.owner is not None:
+            say("Владелец задан через --owner.", "muted")
+        elif args.command is None and interactive:
+            say(f"Выбран владелец {OWNER}.", "muted")
+        else:
+            say("Владелец определён по Git remote.", "muted")
+        session = Session(root, args.depth, load_settings(), cleanup_paths, results,
+                          force_git=args.git_only, interactive=interactive)
         session.scan()
         report.update({"repos": [asdict(row) for row in session.rows],
-                       "github_available": session.catalog is not None,
-                       "github_only": list(session.missing), "github_only_branches": session.missing,
+                       "mode": "ssh" if session.authenticated else "local",
+                       "ssh_verified": session.authenticated,
+                       "catalog_scope": "unavailable" if session.git_only else "public",
+                       "mode_reason": session.mode_reason,
+                       "github_available": bool(session.missing) or not session.git_only or any(r.comparison for r in session.rows),
+                       "catalog_available": not session.git_only,
+                       "known_without_copy": session.missing,
+                       "github_only": None if session.git_only else list(session.missing),
+                       "github_only_branches": None if session.git_only else session.missing,
                        "folders_without_git": session.plain, "incomplete": session.notices})
         exit_code = int(bool(session.notices or any(row.errors for row in session.rows)))
-        if args.command == "check" or session.catalog is None:
+        if args.command != "sync":
             session.show()
-        if args.command == "sync":
-            if session.catalog is not None:
-                session.run()
-                done = sum(result["result"] == "done" for result in results)
-                errors = sum(result["result"] == "error" for result in results)
-                say(f"\n  Завершённых операций — {done}. Ошибок действий — {errors}.", "warning" if errors else "muted")
-                exit_code = int(bool(errors or session.notices or any(row.errors for row in session.rows)))
-            if session.catalog is None:
-                for notice in session.notices:
-                    say("  ! " + notice, "error")
-                say(f"! Синхронизация отключена. Проверьте доступ к GitHub и вход в gh под именем {OWNER}.", "error")
-                exit_code = 1
+        if interactive:
+            session.run(report_shown=args.command is None)
+            done = sum(result["result"] == "done" for result in results)
+            errors = sum(result["result"] == "error" for result in results)
+            say(f"\n  Завершённых операций — {done}. Ошибок действий — {errors}.", "warning" if errors else "muted")
+            exit_code = int(bool(errors or session.notices or any(row.errors for row in session.rows)))
     except EOFError:
-        say("\nВвод завершён. Уже выполненные действия сохраняются. Состояние можно проверить через check.")
+        say("\nВвод завершён. Выполненные действия сохраняются. Снова запустите скрипт для проверки.")
     except (SyncError, OSError) as exc:
         report["error"] = clean_text(str(exc))
         say(f"! Ошибка — {exc}\nОтсутствие репозиториев по неполным данным не устанавливается.", "error")
         exit_code = 1
     except KeyboardInterrupt:
-        say("\nОстановлено пользователем. Выполненные действия сохраняются; проверьте состояние через check.")
+        say("\nОстановлено пользователем. Выполненные действия сохраняются. Снова запустите скрипт для проверки.")
         exit_code = 130
     finally:
         cleanup_errors = cleanup_refs(list(dict.fromkeys(cleanup_paths)))

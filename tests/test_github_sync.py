@@ -21,7 +21,7 @@ SPEC.loader.exec_module(sync)
 
 class OwnerTests(unittest.TestCase):
     def setUp(self):
-        for name in ("OWNER", "SETTINGS_PATH", "TIMEOUT", "NO_COLOR"):
+        for name in ("OWNER", "SETTINGS_PATH", "TIMEOUT", "NO_COLOR", "API_MODE", "SSH_ACTIVE"):
             value = getattr(sync, name)
             self.addCleanup(setattr, sync, name, value)
 
@@ -111,21 +111,12 @@ class OwnerTests(unittest.TestCase):
                 sync.configure_owner(owner)
             self.assertEqual(sync.OWNER, "rvburov")
 
-    def test_inventory_refuses_a_different_active_account(self):
-        sync.configure_owner("romanburov05")
-        with mock.patch.object(sync, "api", return_value={"login": "rvburov"}) as api:
-            with self.assertRaisesRegex(sync.SyncError, "gh auth switch.*romanburov05"):
-                sync.inventory()
-        api.assert_called_once_with("user")
-
     def test_inventory_excludes_other_owners(self):
         sync.configure_owner("romanburov05")
         own = {"full_name": "RomanBurov05/project"}
-        with mock.patch.object(sync, "api", side_effect=[
-            {"login": "RomanBurov05"},
-            [own, {"full_name": "rvburov/project"}],
-        ]):
+        with mock.patch.object(sync, "api", return_value=[own, {"full_name": "rvburov/project"}]) as api:
             self.assertEqual(sync.inventory(), {"romanburov05/project": own})
+        api.assert_called_once_with("users/romanburov05/repos?type=owner&per_page=100", pages=True)
 
     def run_main(self, explicit_owner):
         session = mock.Mock(catalog={}, rows=[], missing={}, plain=[], notices=[])
@@ -191,6 +182,465 @@ class OwnerTests(unittest.TestCase):
             self.assertIn("--owner rvburov", result.stderr)
             self.assertNotIn("GitHub /", result.stdout)
 
+    def test_other_github_origin_never_switches_to_my_upstream(self):
+        sync.configure_owner("mine")
+        with mock.patch.object(sync, "remote_urls", return_value=["git@github.com:other/fork.git"]) as urls:
+            remote, identity, _ = sync.select_remote(Path("fork"), ["upstream", "origin"])
+            self.assertEqual((remote, identity), ("", ""))
+            urls.assert_called_once_with(Path("fork"), "origin")
+
+    def test_menu_combines_local_and_saved_names_and_removes_only_saved_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sync, "ACCOUNTS_PATH", Path(tmp) / "_accounts.json"), \
+                mock.patch.object(sync, "local_owners", return_value=({"local"}, [])), \
+                contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(sync, "menu", side_effect=["+", "save"]), \
+                    mock.patch.object(sync, "prompt", return_value="Local"):
+                self.assertEqual(sync.choose_owner(Path(tmp), None), "local")
+            self.assertEqual(sync.saved_owners(), {"local"})
+            with mock.patch.object(sync, "menu", side_effect=["-", "local"]) as menu, \
+                    mock.patch.object(sync, "pick", return_value="local"), \
+                    mock.patch.object(sync, "confirm", return_value=True):
+                self.assertEqual(sync.choose_owner(Path(tmp), None), "local")
+            first = menu.call_args_list[0].args[1]
+            self.assertEqual([key for key, _ in first].count("local"), 1)
+            self.assertEqual(sync.saved_owners(), set())
+            self.assertIn("local", dict(menu.call_args_list[-1].args[1]))
+
+    def test_once_does_not_create_saved_list(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sync, "ACCOUNTS_PATH", Path(tmp) / "_accounts.json"), \
+                mock.patch.object(sync, "local_owners", return_value=(set(), [])), \
+                mock.patch.object(sync, "menu", side_effect=["+", "once"]), \
+                mock.patch.object(sync, "prompt", return_value="New-Owner"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sync.choose_owner(Path(tmp), None), "new-owner")
+            self.assertFalse(sync.ACCOUNTS_PATH.exists())
+
+    @staticmethod
+    def ssh_responses(login):
+        options = "user git\nhostname github.com\nport 22\n"
+        reply = f"Hi {login}! You've successfully authenticated, but GitHub does not provide shell access."
+        return [subprocess.CompletedProcess([], 0, options, ""), subprocess.CompletedProcess([], 1, "", reply)]
+
+    def test_explicit_key_isolated_and_used_for_git_even_if_original_url_is_https(self):
+        sync.configure_owner("mine")
+        with tempfile.TemporaryDirectory() as folder, \
+                mock.patch.object(sync, "ssh_executable", return_value="ssh"), \
+                mock.patch.object(sync, "command", side_effect=self.ssh_responses("Mine")) as command:
+            key = Path(folder).resolve() / "example key"
+            key.touch()
+            connection = sync.connect_ssh("mine", {"key": str(key)})
+            self.assertIn("IdentitiesOnly=yes", connection.argv)
+            self.assertIn("StrictHostKeyChecking=yes", connection.argv)
+            self.assertIn("BatchMode=yes", connection.argv)
+            self.assertIn(key.as_posix(), connection.argv)
+            self.assertIn("-F", connection.argv)
+            self.assertEqual(command.call_args.args[0], [*connection.argv, "-T", "--", "git@github.com"])
+            sync.SSH_ACTIVE = connection
+            self.assertEqual(sync.github_url(sync.github_id("https://github.com/mine/project.git")),
+                             "git@github.com:mine/project.git")
+            with self.assertRaises(sync.SyncError):
+                sync.github_url("other/project")
+            with self.assertRaises(sync.SyncError):
+                sync.connect_ssh("mine", {"key": str(key) + ".pub"})
+        with mock.patch.dict(sync.os.environ, {"GH_TOKEN": "unused", "GITHUB_TOKEN": "unused",
+                                               "GITHUB_SYNC_TOKEN": "unused", "GIT_SSH_COMMAND": "wrong"}), \
+                mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            sync.command(["git", "ls-remote", "git@github.com:mine/project.git"])
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["GIT_ALLOW_PROTOCOL"], "ssh")
+            self.assertEqual(sync.shlex.split(env["GIT_SSH_COMMAND"]), list(connection.argv))
+            self.assertFalse({"GITHUB_TOKEN", "GITHUB_SYNC_TOKEN", "GH_TOKEN"} & env.keys())
+
+    def test_wrong_login_does_not_save_or_fall_back_to_another_account(self):
+        sync.configure_owner("mine")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sync, "ACCOUNTS_PATH", Path(tmp) / "_accounts.json"), \
+                mock.patch.object(sync, "ssh_executable", return_value="ssh"), \
+                mock.patch.object(sync, "menu", side_effect=["host", ""]), \
+                mock.patch.object(sync, "prompt", return_value="github-mine"), \
+                mock.patch.object(sync, "command", side_effect=self.ssh_responses("other")), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(sync.configure_ssh("mine"))
+            self.assertIn("принадлежит other", output.getvalue())
+            self.assertFalse(sync.ACCOUNTS_PATH.exists())
+            self.assertIsNone(sync.SSH_ACTIVE)
+
+    def test_unexpected_host_and_unsuccessful_auth_are_rejected(self):
+        options, reply = self.ssh_responses("mine")
+        with mock.patch.object(sync, "ssh_executable", return_value="ssh"), \
+                mock.patch.object(sync, "command", return_value=subprocess.CompletedProcess(
+                    [], 0, "user git\nhostname example.org\nport 22\n", "")) as call:
+            with self.assertRaises(sync.SyncError):
+                sync.connect_ssh("mine", {"host": "wrong"})
+            self.assertEqual(call.call_count, 1)
+        reply.returncode = 255
+        with mock.patch.object(sync, "ssh_executable", return_value="ssh"), \
+                mock.patch.object(sync, "command", side_effect=[options, reply]):
+            with self.assertRaises(sync.SyncError):
+                sync.connect_ssh("mine", {"host": "github.com"})
+
+    def test_manual_ssh_setup_preserves_other_profile_and_existing_owner_list(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(sync, "ACCOUNTS_PATH", Path(tmp) / "_accounts.json"), \
+                mock.patch.object(sync, "local_owners", return_value=(set(), [])), \
+                mock.patch.object(sync, "menu", side_effect=["+", "ssh", "host", ":", "key"]), \
+                mock.patch.object(sync, "pick", return_value="other"), \
+                mock.patch.object(sync, "prompt", side_effect=["Mine", "github-mine", "~/.ssh/example"]), \
+                mock.patch.object(sync, "connect_ssh", side_effect=[
+                    sync.SSHConnection("mine", "github-mine", ("ssh",)),
+                    sync.SSHConnection("other", "github.com", ("ssh",))]), \
+                contextlib.redirect_stdout(io.StringIO()):
+            sync.write_config(sync.ACCOUNTS_PATH, {"owners": ["other"]})
+            self.assertEqual(sync.choose_owner(Path(tmp), None), "mine")
+            self.assertEqual(sync.choose_owner(Path(tmp), None), "other")
+            self.assertEqual(sync.account_data(), ({"mine", "other"}, {
+                "mine": {"host": "github-mine"}, "other": {"key": "~/.ssh/example"}}))
+
+    def test_failed_ssh_recheck_clears_previous_connection_and_disables_network(self):
+        sync.configure_owner("mine")
+        sync.SSH_ACTIVE = sync.SSHConnection("mine", "github.com", ("ssh",))
+        session = sync.Session(Path("."), None, sync.Settings(known={"mine/project"}), [], [])
+        with mock.patch.object(sync, "account_data", return_value=({"mine"}, {"mine": {"host": "github.com"}})), \
+                mock.patch.object(sync, "connect_ssh", side_effect=sync.SyncError("wrong account")), \
+                mock.patch.object(sync, "discover", return_value=([], [], [])), \
+                mock.patch.object(sync, "api", side_effect=AssertionError("unexpected API call")), \
+                mock.patch.object(sync, "command", side_effect=AssertionError("unexpected Git command")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            session.scan()
+        self.assertFalse(session.authenticated)
+        self.assertTrue(session.notices)
+        self.assertFalse(session.missing)
+        with self.assertRaises(sync.SyncError):
+            sync.github_url("mine/project")
+
+    def test_ssh_only_checks_saved_addresses_without_cloning_or_touching_archive(self):
+        sync.configure_owner("mine")
+        sync.SSH_ACTIVE = sync.SSHConnection("mine", "github.com", ("ssh",))
+        settings = sync.Settings(known={"mine/project", "mine/archived", "mine/skip"}, excluded={"mine/skip"})
+        self.assertEqual(sync._settings_decode(sync._settings_data(settings)), settings)
+        with self.assertRaises(sync.SyncError):
+            sync._settings_decode({"known": ["other/project"]})
+        session = sync.Session(Path("."), None, settings, [], [], force_git=True)
+
+        def discover(root, depth, archived):
+            archived.add("archived")
+            return [], [], []
+
+        with mock.patch.object(sync, "start_ssh", return_value=""), \
+                mock.patch.object(sync, "discover", side_effect=discover), \
+                mock.patch.object(sync, "api", side_effect=AssertionError("unexpected API call")), \
+                mock.patch.object(sync, "fetch_ssh_refs", return_value=({"main": "a" * 40}, {})) as refs, \
+                mock.patch.object(sync, "command", side_effect=AssertionError("unexpected subprocess")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            session.scan()
+        self.assertEqual(session.missing, {"mine/project": {"main": "a" * 40}})
+        refs.assert_called_once_with("mine/project")
+
+    def test_push_verifies_login_and_rejects_url_rewrite(self):
+        sync.configure_owner("mine")
+        sync.SSH_ACTIVE = sync.SSHConnection("mine", "github-mine", ("ssh",))
+        url = "git@github-mine:mine/project.git"
+        with mock.patch.object(sync, "verify_ssh_login") as verify, \
+                mock.patch.object(sync, "git", side_effect=[url, "git@github.com:other/project.git"]):
+            with self.assertRaises(sync.SyncError):
+                sync.ssh_url("mine/project", Path("repo"), push=True)
+            verify.assert_called_once_with(sync.SSH_ACTIVE)
+
+    def test_direct_catalog_is_public_without_login_and_filters_owner(self):
+        sync.configure_owner("mine")
+        first = io.BytesIO(b'[{"full_name":"mine/first"}]')
+        first.headers = {"Link": '<https://api.github.com/users/mine/repos?page=2>; rel="next"'}
+        second = io.BytesIO(b'[{"full_name":"other/ignore"},{"full_name":"mine/second"}]')
+        second.headers = {}
+        with mock.patch.dict(sync.os.environ, {"GH_TOKEN": "unused", "GITHUB_TOKEN": "unused", "GITHUB_SYNC_TOKEN": "unused"}), \
+                mock.patch.object(sync, "command", side_effect=AssertionError("subprocess")), \
+                mock.patch.object(sync, "build_opener") as factory:
+            fetch = factory.return_value.open
+            fetch.side_effect = [first, second]
+            repos, reason = sync.open_catalog(force_git=False)
+        self.assertEqual(sync.API_MODE, "public")
+        self.assertEqual(reason, "")
+        self.assertEqual(set(repos), {"mine/first", "mine/second"})
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn("&page=2", fetch.call_args.args[0].full_url)
+        for call in fetch.call_args_list:
+            request = call.args[0]
+            self.assertTrue(request.full_url.startswith("https://api.github.com/users/mine/repos?"))
+            self.assertFalse(request.has_header("Authorization"))
+
+    def test_cross_host_redirect_is_rejected(self):
+        request = sync.Request("https://api.github.com/user")
+        with self.assertRaises(sync.SyncError):
+            sync.GitHubRedirect().redirect_request(request, None, 302, "", {}, "https://example.org/user")
+
+    def test_git_only_scans_known_projects_and_does_not_claim_an_empty_catalog(self):
+        sync.configure_owner("mine")
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            root = Path(tmp).resolve()
+            path = root / "different-local-name"
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            def replace(name, **kwargs):
+                return stack.enter_context(mock.patch.object(sync, name, **kwargs))
+
+            sync.SSH_ACTIVE = sync.SSHConnection("mine", "github.com", ("ssh",))
+            replace("start_ssh", return_value="")
+            replace("discover", return_value=([path], [], []))
+            replace("inventory", side_effect=AssertionError("gh inventory"))
+            replace("api", side_effect=AssertionError("gh api"))
+            replace("command", side_effect=AssertionError("unexpected subprocess"))
+            replace("remote_urls", return_value=["git@github.com:mine/project.git"])
+            replace("partial_clone", return_value=False)
+            replace("current_branch", return_value="main")
+            replace("blockers", return_value=[])
+            replace("status_files", return_value=["?? local.txt"])
+            replace("special_tree", return_value=[])
+            replace("refs", side_effect=lambda p, prefix: {"main": "a" * 40} if prefix.endswith("/heads") else {})
+
+            def fake_git(folder, *args):
+                if args == ("remote",):
+                    return "origin"
+                if args[:2] == ("ls-remote", "--get-url"):
+                    return args[-1]
+                if args[0] == "stash" or "fetch" in args:
+                    return ""
+                if args[0] == "for-each-ref":
+                    return "main\0" + "a" * 40 + "\0origin\0refs/heads/main"
+                self.fail(args)
+
+            replace("git", side_effect=fake_git)
+            session = sync.Session(root, None, sync.Settings(), [], [], force_git=True)
+            session.scan()
+            row, = session.rows
+            self.assertTrue(row.fetched)
+            self.assertEqual(sync.active_branch(row).state, "equal")
+            self.assertEqual(row.dirty, ["?? local.txt"])
+            self.assertIn("mine/project", session.catalog)
+            self.assertEqual(session.maintenance_candidates(), [])
+            sync.show_report(session.rows, session.catalog, [], [], {}, git_only=True)
+            self.assertIn("Проверены только известные адреса", output.getvalue())
+            self.assertNotIn("ИЗВЕСТНЫЕ РЕПОЗИТОРИИ БЕЗ ПРИВЯЗАННОЙ КОПИИ", output.getvalue())
+
+    def test_shallow_git_refs_have_unknown_counts_without_api(self):
+        row = sync.Repo("project", git_only=True, comparison="git-refs", blockers=[sync.SHALLOW])
+        branch = sync.Branch("main", local="1" * 40, remote="2" * 40)
+        with mock.patch.object(sync, "api", side_effect=AssertionError("gh api")):
+            sync.compare_branch(row, branch)
+        self.assertEqual(branch.state, "different")
+        self.assertIsNone(branch.behind)
+
+    def test_git_only_push_rejects_generic_yes(self):
+        sync.configure_owner("mine")
+        row = sync.Repo("project", identity="mine/project", remote_identity="mine/project",
+                        remote="origin", fetched=True, git_only=True, comparison="git")
+        branch = sync.Branch("main", remote_name="main", local="a" * 40, remote="b" * 40)
+        with mock.patch.object(sync, "remote_urls", return_value=["git@github.com:mine/project.git"]), \
+                mock.patch.object(sync, "config", return_value=""), \
+                mock.patch.object(sync, "remote_sha", return_value=branch.remote), \
+                mock.patch.object(sync, "preview"), mock.patch.object(sync, "prompt", return_value="да"), \
+                mock.patch.object(sync, "command", side_effect=AssertionError("unexpected push")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(sync.push_branch(row, branch, branch.local, {}))
+
+
+class InteractionTests(unittest.TestCase):
+    """Изолированный ввод и искусственные профили без процессов Git и SSH."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.keys = self.home / ".ssh"
+        self.keys.mkdir()
+        stack.enter_context(mock.patch.object(Path, "home", return_value=self.home))
+        stack.enter_context(mock.patch.dict(sync.os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}))
+        stack.enter_context(mock.patch.object(sync, "ACCOUNTS_PATH", self.home / "accounts.json"))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", None))
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "command", side_effect=AssertionError("unexpected command")))
+        stack.enter_context(mock.patch.object(sync, "ssh_executable", return_value="/fake/ssh"))
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def edit(self, seq, labels=None):
+        chars = iter(seq)
+        get_key = lambda: sync.terminal_key(lambda continuation=False: next(chars, ""))
+        return sync.edit_line("› ", labels or [], get_key)
+
+    def test_arrows_application_and_normal_mode(self):
+        labels = ["one", "two", "three"]
+        self.assertEqual(self.edit("\x1bOB\x1b[B\r", labels), "2")
+        self.assertEqual(self.edit("\x1bOA\x1b[A\r", labels), "2")
+        self.assertIn("two", self.output.getvalue())
+        self.assertEqual(self.edit("\x1bOB\x1bOA\r", labels), "")
+        self.assertEqual(self.edit("\r", labels), "")
+        self.assertEqual(self.edit("10\r", ["project"] * 10), "10")
+        self.assertEqual(self.edit("/поиск\r", labels), "/поиск")
+        self.assertEqual(self.edit(">\r", labels), ">")
+
+    def test_edit_inside_text_and_no_confirmation_history(self):
+        self.assertEqual(self.edit("акунт\x1bOD\x1b[D\x1bODка\x1bOC\x1b[C\r"), "аккаунт")
+        self.assertEqual(self.edit("abx\x1b[H\x1b[C\x1b[3~\x1b[F\x7fc\r"), "ac")
+        self.assertEqual(self.edit("\x1bOA\x1b[B\r"), "")
+        self.assertEqual(self.edit("\x1b[200~test\n\x1b[201~\r"), "test")
+        with self.assertRaises(KeyboardInterrupt):
+            self.edit("\x03")
+        with self.assertRaises(EOFError):
+            self.edit("\x04")
+
+    @unittest.skipIf(sync.os.name == "nt", "Требуется POSIX-терминал")
+    def test_terminal_input_restores_settings(self):
+        import os
+        import pty
+        import select
+        import tty
+        import termios
+
+        for typed, expected in [(b"\x1bOB\x1b[B\r", "2"), ("мак\x1bODс\r".encode(), "маск")]:
+            master, slave = pty.openpty()
+            with contextlib.ExitStack() as stack:
+                stack.callback(os.close, master)
+                stack.callback(os.close, slave)
+                stdin = stack.enter_context(os.fdopen(os.dup(slave), "r", encoding="utf-8"))
+                stdout = stack.enter_context(os.fdopen(os.dup(slave), "w", encoding="utf-8"))
+                initial = termios.tcgetattr(slave)
+                real_setcbreak = tty.setcbreak
+
+                def inject(fd, when):
+                    real_setcbreak(fd, when)
+                    os.write(master, typed)
+
+                with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                        mock.patch.dict(os.environ, {"TERM": "xterm-256color"}), \
+                        mock.patch.object(tty, "setcbreak", side_effect=inject):
+                    answer = sync.prompt("Выбор", ["first", "second"])
+                self.assertEqual(answer, expected)
+                # На macOS при возврате ICANON ядро ставит PENDIN до следующего ввода.
+                # Проверяем обычное чтение строки после редактора и затем все параметры.
+                os.write(master, b"ok\n")
+                self.assertTrue(select.select([slave], [], [], 1)[0])
+                self.assertEqual(os.read(slave, 10), b"ok\n")
+                self.assertEqual(termios.tcgetattr(slave), initial)
+
+    def test_discovery_does_not_walk_disk_or_offer_server_key_automatically(self):
+        for name in ("github_mine", "github_mine.pub", "github_other", "github_other.pub",
+                     "server", "server.pub", "known_hosts", "config", "github_key.old", "id_ed25519"):
+            (self.keys / name).touch()
+        external = self.home / "external-key"
+        external.touch()
+        sub = self.keys / "sub"
+        sub.mkdir()
+        (sub / "github_key").touch()
+        profiles = {"other": {"key": "~/.ssh/github_other"}}
+        with mock.patch.object(sync, "github_host_options", side_effect=[
+                [], [("identityfile", str(external)), ("identityfile", "~/.ssh/id_ed25519")]]):
+            preferred, files = sync.ssh_choices("mine", profiles)
+        self.assertEqual(preferred[0], {"key": "~/.ssh/github_mine"})
+        self.assertIn({"key": "~/external-key"}, preferred)
+        self.assertIn({"key": "~/.ssh/server"}, files)
+        self.assertNotIn({"key": "~/.ssh/server"}, preferred)
+        self.assertEqual({p["key"] for p in files},
+                         {"~/.ssh/github_mine", "~/.ssh/server", "~/.ssh/id_ed25519", "~/external-key"})
+
+    def test_apple_keychain_is_enabled_for_one_explicit_key(self):
+        path = self.keys / "github_key"
+        path.touch()
+        with mock.patch.object(sync.sys, "platform", "darwin"), mock.patch.object(sync, "verify_ssh_login"):
+            connection = sync.connect_ssh("mine", {"key": "~/.ssh/github_key"})
+        self.assertIn("UseKeychain=yes", connection.argv)
+        self.assertIn("IdentitiesOnly=yes", connection.argv)
+        self.assertEqual(connection.argv.count("-i"), 1)
+        self.assertEqual(connection.argv[connection.argv.index("-i") + 1], path.as_posix())
+
+    def test_auto_setup_checks_owner_and_saves_only_matching_profile(self):
+        profiles = [{"key": "~/.ssh/wrong"}, {"key": "~/.ssh/mine"}]
+        ok = sync.SSHConnection("mine", "github.com", ("ssh",))
+        with mock.patch.object(sync, "ssh_choices", return_value=(profiles, profiles)), \
+                mock.patch.object(sync, "menu", return_value="auto"), \
+                mock.patch.object(sync, "connect_ssh", side_effect=[sync.SSHKeyError("wrong"), ok]):
+            self.assertIs(sync.configure_ssh("mine"), ok)
+        self.assertEqual(sync.account_data(), ({"mine"}, {"mine": profiles[1]}))
+
+    def test_two_accounts_use_distinct_files_verified_by_greeting(self):
+        first = self.keys / "github_key"
+        second = self.keys / "github_second"
+        first.touch()
+        second.touch()
+        checked = []
+
+        def fake_ssh(args, **kwargs):
+            self.assertEqual(args[0], "/fake/ssh")
+            if "-G" in args:
+                host = args[-1].removeprefix("git@")
+                info = f"user git\nhostname {host}\nport 22\n"
+                if host == "github.com":
+                    info += f"identityfile {first}\nidentityfile {second}\n"
+                return subprocess.CompletedProcess(args, 0, info, "")
+            self.assertIn("-T", args)
+            self.assertEqual(args[-1], "git@github.com")
+            chosen = args[args.index("-i") + 1]
+            checked.append(chosen)
+            login = {first.as_posix(): "mine", second.as_posix(): "second"}[chosen]
+            reply = f"Hi {login}! You've successfully authenticated, but GitHub does not provide shell access."
+            return subprocess.CompletedProcess(args, 1, "", reply)
+
+        # У двух разных логинов первоначально одинаковый путь. Чужое приветствие
+        # не даёт доступа к проектам и не считается успешным входом.
+        sync.write_config(sync.ACCOUNTS_PATH, {"owners": ["second"], "ssh": {"second": {"key": "~/.ssh/github_key"}}})
+        with mock.patch.object(sync, "command", side_effect=fake_ssh), \
+                mock.patch.object(sync, "menu", side_effect=["auto", "auto"]):
+            self.assertEqual(sync.configure_ssh("second").owner, "second")
+            self.assertEqual(sync.configure_ssh("mine").owner, "mine")
+        self.assertEqual(checked, [first.as_posix(), second.as_posix(), first.as_posix()])
+        self.assertIn("Ключ принадлежит mine, выбран second", self.output.getvalue())
+        self.assertEqual(sync.account_data()[1], {
+            "mine": {"key": "~/.ssh/github_key"}, "second": {"key": "~/.ssh/github_second"}})
+
+    def test_windows_extended_key_codes(self):
+        keyboard = mock.Mock()
+        keyboard.getwch.side_effect = ["\xe0", "P", "\x00", "P", "\r", "a", "c", "\xe0", "K", "b", "\r"]
+        with mock.patch.dict(sys.modules, {"msvcrt": keyboard}), \
+                mock.patch.object(sys, "stdin", mock.Mock()), \
+                mock.patch.object(sys, "stdout", mock.Mock()), \
+                mock.patch.object(sync.os, "name", "nt"), \
+                mock.patch.dict(sync.os.environ, {"TERM": "xterm"}):
+            self.assertEqual(sync.prompt("Выбор", ["one", "two"]), "2")
+            self.assertEqual(sync.prompt("Текст"), "abc")
+
+    def test_auto_stops_on_network_failure_and_limits_attempts(self):
+        profiles = [{"key": str(n)} for n in range(8)]
+        for exc, count in [(sync.SyncError("host verification"), 1), (sync.SSHKeyError("wrong"), 3)]:
+            with mock.patch.object(sync, "ssh_choices", return_value=(profiles, [])), \
+                    mock.patch.object(sync, "connect_ssh", side_effect=exc) as connect:
+                with self.assertRaises(sync.SyncError):
+                    sync.auto_ssh("mine", {})
+                self.assertEqual(connect.call_count, count)
+        self.assertFalse(sync.ACCOUNTS_PATH.exists())
+
+    def test_saved_login_failure_offers_recovery_only_in_interactive_mode(self):
+        profile = {"key": "~/.ssh/example"}
+        ok = sync.SSHConnection("mine", "github.com", ("ssh",))
+        with mock.patch.object(sync, "account_data", return_value=({"mine"}, {"mine": profile})), \
+                mock.patch.object(sync, "connect_ssh", side_effect=sync.SSHKeyError("publickey")), \
+                mock.patch.object(sync, "configure_ssh", return_value=ok) as setup:
+            self.assertIn("publickey", sync.start_ssh())
+            setup.assert_not_called()
+            self.assertIsNone(sync.SSH_ACTIVE)
+            self.assertEqual(sync.start_ssh(interactive=True), "")
+            self.assertIs(sync.SSH_ACTIVE, ok)
+            setup.assert_called_once()
+
+    def test_diagnostic_is_specific_and_does_not_echo_banner(self):
+        conn = sync.SSHConnection("mine", "github.com", ("ssh", "-i", "fake"))
+        for text, expected in [("Permission denied (publickey).", "publickey"),
+                               ("Host key verification failed.", "Ключ сервера"),
+                               ("Could not resolve hostname", "DNS"),
+                               ("Connection timed out", "сеть"),
+                               ("agent refused operation", "Агент")]:
+            exc = sync.ssh_failure(255, "private-banner\n" + text, conn)
+            self.assertIn(expected, str(exc))
+            self.assertNotIn("private-banner", str(exc))
+
 
 class SshAliasTests(unittest.TestCase):
     def command_result(self, output):
@@ -201,7 +651,7 @@ class SshAliasTests(unittest.TestCase):
                 "host account-alias\nhostname github.com\nport 22\n")) as command:
             self.assertTrue(sync.ssh_github_host("account-alias"))
         args = command.call_args.args[0]
-        self.assertEqual(args[0], "ssh")
+        self.assertEqual(args[0], sync.ssh_executable() or "ssh")
         self.assertIn("-G", args)
         self.assertEqual(args[-1], "account-alias")
 

@@ -132,18 +132,26 @@ SSH-псевдонимы проверяются через ssh -G без под�
   В скобках указано количество проектов в каждом разделе. Проект учитывается
   один раз внутри пункта, даже если у него несколько копий, веток или тегов
   с отличиями. Один проект может одновременно требовать нескольких действий.
-  Зелёный ноль означает отсутствие отличий, жёлтый счётчик показывает изменения,
-  красный — расхождения и конфликты. Прочерк означает недоступность проверки.
+  Зелёный ноль означает отсутствие отличий. Жёлтый счётчик показывает изменения
+  и расхождения веток, красный в пункте 5 — обнаруженные конфликты. Прочерк
+  означает недоступность проверки.
 
   1. Получить обновления с GitHub. Учитываются все отстающие текущие ветки.
      Показаны причины пропуска и план доступных обновлений. Выберите все проекты
      из плана или укажите номера и диапазоны, например 1-5 или 4-7,9.
      Пробелы и запятые разделяют номера, повторы учитываются один раз.
-     Затем подтвердите выбранный план один раз. Обновляются только чистые
-     текущие ветки, которые можно продвинуть вперёд (fast-forward). Изменения
-     файлов из входящих коммитов, включая удаления, применяются локально.
-     Никаких отправок, клонирования, удаления веток или выбора версии конфликта.
-     Если состояние изменится, конкретная операция может быть пропущена.
+     Обновляются только текущие ветки, которые можно продвинуть вперёд
+     (fast-forward). В чистом проекте с подмодулями проверяется, что их пути,
+     версии и .gitmodules не меняются. Подмодули не обновляются.
+     Если изменены только обычные текстовые файлы вне индекса, скрипт пробует
+     наложить правки на версию GitHub в отдельной временной базе Git. Можно
+     сравнить изменения, перенести правки, принять GitHub или пропустить проект.
+     При конфликте выберите пункт 5. До подтверждения проекта файлы не меняются.
+     Для проекта с правками сначала сохраняется и проверяется копия всей папки
+     в ~/GitHubSync-Backups/<логин>/, включая .git и игнорируемые файлы.
+     Резерв может содержать секреты. Затем скрипт повторяет пробу и проверяет
+     ветки и содержимое файлов. Не редактируйте проект во время обновления.
+     Входящие изменения, включая удаления, применяются локально без отправки.
   2. Локальные изменения. Учитываются проекты с правками вне коммитов, включая
      новые файлы. Через «Показать все проекты» можно открыть остальные копии.
      В карточке доступны список файлов, изменения в индексе и в рабочей папке,
@@ -158,7 +166,14 @@ SSH-псевдонимы проверяются через ssh -G без под�
      Удаление на GitHub защищено проверкой ожидаемого SHA (--force-with-lease).
   4. Управление тегами. Выберите проект с отличиями. Можно скачать
      отсутствующий тег. Перезапись и отправка тегов запрещены.
-  5. Расхождения и конфликты. Слияния готовятся в отдельной рабочей копии
+  5. Расхождения и конфликты. При конфликте переноса локальных правок сравните
+     изменения и выберите целиком свою версию или версию GitHub для каждого
+     спорного файла. Enter откладывает весь проект. До подтверждения и создания
+     резерва рабочая папка остаётся без изменений. Если на GitHub файл
+     удалён, сменил тип или был переименован, доступно только сравнение.
+     При переносе правок рядом с резервом сохраняется edits-*.patch с
+     результатом пробы. Этот файл тоже может содержать секреты.
+     Слияния разошедшихся веток готовятся в отдельной рабочей копии
      в Git-каталоге проекта (github-sync-worktrees). Для каждого конфликтного
      файла можно выбрать версию, исправить его вручную там или отложить.
      Чтобы продолжить, повторно выберите слияние с теми же коммитами.
@@ -218,10 +233,11 @@ SSH-псевдонимы проверяются через ssh -G без под�
   Отправка на GitHub требует отдельного подтверждения после просмотра коммитов.
   Отправляется только выбранная ветка без принудительной перезаписи. Может
   запуститься CI/CD. Удаление ветки — отдельное действие в пункте 3.
-  Правки вне коммитов, незавершённые операции, detached HEAD, submodules,
-  LFS, shallow/sparse/partial clone и неоднозначная привязка блокируют
-  обновления веток. Скрипт не делает reset, rebase или stash и не удаляет
-  проекты. Замена адреса origin требует подтверждения плана. При clone автозагрузка LFS
+  Правки вне коммитов и подмодули разрешены только в описанных выше сценариях
+  получения обновлений. Новые и подготовленные к коммиту файлы, незавершённые
+  операции, detached HEAD, LFS, shallow/sparse/partial clone и неоднозначная
+  привязка блокируют обновления веток. Скрипт не делает reset, rebase или stash
+  и не удаляет проекты. Замена адреса origin требует подтверждения плана. При clone автозагрузка LFS
   отключена. Вместо больших файлов могут остаться указатели.
 
 
@@ -246,7 +262,7 @@ import argparse
 from collections import Counter
 from collections.abc import Iterable
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 from http.client import HTTPException
@@ -994,6 +1010,14 @@ class Branch:
 
 
 @dataclass
+class UpdateTrial:
+    modules: bool = False
+    fingerprint: str = ""
+    conflicts: list[str] = field(default_factory=list)
+    error: str = ""
+
+
+@dataclass
 class Repo:
     path: str
     identity: str = ""
@@ -1015,6 +1039,7 @@ class Repo:
     ignored: list[str] = field(default_factory=list)
     fetch_prefix: str = ""
     git_only: bool = False
+    trial: UpdateTrial | None = None
 
 
 def status_files(path: Path) -> list[str]:
@@ -1081,12 +1106,119 @@ def partial_clone(path: Path) -> bool:
 
 def special_tree(path: Path, sha: str) -> list[str]:
     reasons = []
-    if "160000" in git(path, "ls-tree", "-r", "--format=%(objectmode)", sha).splitlines():
+    settings = git(path, "ls-tree", "--name-only", sha, "--", ".gitmodules", ".lfsconfig").splitlines()
+    if ".gitmodules" in settings or "160000" in git(path, "ls-tree", "-r", "--format=%(objectmode)", sha).splitlines():
         reasons.append(SUBMODULES)
     lfs = command(["grep", "-I", "-l", "-F", "-e", "filter=lfs", sha, "--", ":(glob)**/.gitattributes"], path, (0, 1)).stdout.strip()
-    if lfs or git(path, "ls-tree", "--name-only", sha, "--", ".lfsconfig"):
+    if lfs or ".lfsconfig" in settings:
         reasons.append("Обнаружены настройки Git LFS. Файлы LFS требуют отдельной проверки.")
     return reasons
+
+
+def submodule_ff_safe(path: Path, old: str, new: str) -> bool:
+    """Проверяем изменения указателей подмодулей и их настроек между снимками."""
+    if not old or not new:
+        return False
+    # Без поиска переименований у каждой записи один путь, даже с пробелами и табуляцией.
+    raw = command(["diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--ignore-submodules=none", old, new, "--"], path).stdout.split("\0")
+    if raw.pop() or len(raw) % 2:
+        return False
+    for i in range(0, len(raw), 2):
+        fields = raw[i].split()
+        if (len(fields) != 5 or fields[0] == ":160000" or fields[1] == "160000"
+                or raw[i + 1].rsplit("/", 1)[-1].casefold() == ".gitmodules"):
+            return False
+    return True
+
+
+def export_patch(path: Path, target: Path, *args: str) -> str:
+    # Git пишет байты напрямую, без преобразования кодировки и переводов строк Python.
+    git(path, "diff", "--binary", "--full-index", "--no-color", "--no-renames", "--no-ext-diff",
+        "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative",
+        f"--output={target}", *args, "--")
+    return hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def trial_edits(row: Repo, b: Branch, scratch: Path, choices: dict[str, str] | None = None) -> UpdateTrial:
+    """Применяем правки к входящему дереву в собственном индексе и базе объектов."""
+    path = Path(row.path)
+    edits = scratch / "local.patch"
+    fingerprint = export_patch(path, edits)
+    if not edits.stat().st_size:
+        raise SyncError("Правки изменились. Повторите проверку.")
+    objects = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "objects")).resolve()
+    if in_archive(objects) or not objects.is_dir() or "\n" in str(objects) or "\r" in str(objects):
+        raise SyncError("Не удалось проверить путь к объектам Git.")
+    fmt = git(path, "rev-parse", "--show-object-format")
+    git(scratch, "init", "--quiet", "--template=", f"--object-format={fmt}", ".")
+    # Исходные объекты доступны только для чтения. Новые объекты остаются в scratch.
+    (scratch / ".git/objects/info/alternates").write_bytes(os.fsencode(objects.as_posix()) + b"\n")
+    git(scratch, "read-tree", b.remote)
+    # При удалении/переименовании git apply может отказать без записей о конфликте.
+    incoming = command(["ls-files", "--stage", "-z"], scratch).stdout.split("\0")
+    regular = {line.partition("\t")[2] for line in incoming if line.startswith(("100644 ", "100755 "))}
+    missing = sorted(line[3:] for line in row.dirty if line[3:] not in regular)
+    if missing:
+        return UpdateTrial(fingerprint=fingerprint, conflicts=missing,
+                           error="На GitHub файл удалён, переименован или сменил тип. Проверьте его вручную.")
+    applied = command(["apply", "--cached", "--3way", "--whitespace=nowarn", str(edits)], scratch, (0, 1))
+    unresolved = command(["ls-files", "-u", "-z"], scratch).stdout.split("\0")
+    stages: dict[str, dict[str, tuple[str, str]]] = {}
+    for entry in filter(None, unresolved):
+        info, _, name = entry.partition("\t")
+        mode, oid, stage = info.split()
+        if "\ufffd" in name or not name or mode not in {"100644", "100755"}:
+            raise SyncError("Неоднозначный путь или тип файла. Проверьте правки вручную.")
+        stages.setdefault(name, {})[stage] = mode, oid
+    if applied.returncode and not stages:
+        raise SyncError("Не удалось применить правки в пробной копии. Проверьте файлы в пункте 2.")
+    trial = UpdateTrial(fingerprint=fingerprint, conflicts=sorted(stages))
+    if stages and choices is None:
+        return trial
+    if set(choices or {}) != set(stages):
+        raise SyncError("Список конфликтов изменился. Повторите проверку.")
+    for name, versions in stages.items():
+        # Временный индекс основан на GitHub (2), сверху накладываются локальные правки (3).
+        stage = {"github": "2", "local": "3"}.get(choices[name])
+        if stage not in versions:
+            raise SyncError("Нужна ручная проверка удалённого или переименованного файла.")
+        mode, oid = versions[stage]
+        git(scratch, "update-index", "--cacheinfo", mode, oid, name)
+    if git(scratch, "ls-files", "-u"):
+        raise SyncError("Пробное объединение не закончено.")
+    export_patch(scratch, scratch / "merged.patch", "--cached", b.remote)
+    return trial
+
+
+def check_incoming(row: Repo) -> None:
+    """Исключения только для fast-forward текущей ветки. Остальные действия по-прежнему закрыты."""
+    row.trial = None
+    b = active_branch(row)
+    if (not b or b.state != "behind" or not b.remote or not row.fetched or row.errors
+            or row.readonly or row.unlinked or row.dirty is None
+            or any(reason != SUBMODULES for reason in row.blockers)):
+        return
+    path = Path(row.path)
+    try:
+        if SUBMODULES in row.blockers:
+            if row.dirty or not submodule_ff_safe(path, b.local, b.remote):
+                raise SyncError("Есть локальные правки или обновление затрагивает подмодули. Проверьте их отдельно.")
+            row.trial = UpdateTrial(modules=True)
+        elif row.dirty:
+            if (not (path / ".git").is_dir() or (path / ".git").is_symlink()
+                    or any(not line.startswith(" M ") or "\ufffd" in line or "\n" in line
+                           or (path / line[3:]).is_symlink() or not (path / line[3:]).is_file()
+                           or Path(line[3:]).name.casefold() in {".gitmodules", ".gitattributes", ".lfsconfig"}
+                           for line in row.dirty)):
+                raise SyncError("Автоперенос доступен только для правок обычных файлов вне индекса. См. пункт 2.")
+            stats = command(["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv"], path).stdout
+            if any(line.startswith("-\t-\t") for line in stats.split("\0")):
+                raise SyncError("Есть двоичные правки. Сначала разберите их в пункте 2.")
+            with tempfile.TemporaryDirectory(prefix="github-sync-trial-") as tmp:
+                row.trial = trial_edits(row, b, Path(tmp).resolve())
+    except (OSError, SyncError) as exc:
+        row.trial = UpdateTrial(error=str(exc))
 
 
 def refs(path: Path, prefix: str) -> dict[str, str]:
@@ -1713,7 +1845,7 @@ LABELS = {
 
 BRANCH_STYLES = {
     "equal": ("✓", "ok"), "ahead": ("↑", "local"), "behind": ("↓", "incoming"),
-    "conflict": ("!", "error"), "unrelated": ("!", "error"),
+    "conflict": ("!", "error"), "unrelated": ("!", "warning"),
     "diverged-clean": ("↕", "warning"), "diverged-unchecked": ("↕", "warning"),
     "different": ("?", "warning"), "unknown": ("?", "warning"),
     "local-only": ("•", "local"), "remote-only": ("•", "muted"),
@@ -1741,13 +1873,16 @@ def branch_summary(branch: Branch) -> str:
     return message
 
 
-def sync_reasons(row: Repo, copies: int) -> list[str]:
-    reasons = list(row.blockers)
+def sync_reasons(row: Repo, copies: int, *, incoming: bool = False) -> list[str]:
+    trial = row.trial if incoming else None
+    reasons = [reason for reason in row.blockers if not (trial and (trial.modules or trial.error) and reason == SUBMODULES)]
+    if trial and trial.error:
+        reasons.append(trial.error)
     if row.readonly:
         reasons.append("Выбран режим только проверки.")
     if row.unlinked:
         reasons.append("У проекта нет адреса удалённого репозитория.")
-    if row.dirty:
+    if row.dirty and not (trial and (trial.fingerprint or trial.error)):
         reasons.append("Сначала разберите изменения в рабочей папке.")
     if copies > 1:
         reasons.append("Найдено несколько локальных копий этого репозитория.")
@@ -1899,7 +2034,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     dirty = [Path(row.path).name for row in ordered if row.dirty]
     if dirty:
         show_names("Изменения вне коммитов", dirty, "local")
-    conflicts = [Path(r.path).name for r in ordered if any(b.state == "conflict" for b in r.branches)
+    conflicts = [Path(r.path).name for r in ordered if (r.trial and r.trial.conflicts) or any(b.state == "conflict" for b in r.branches)
                  or any(line[:2] in CONFLICT_CODES for line in (r.dirty or []))]
     if conflicts:
         show_names("! Конфликты", conflicts, "error")
@@ -1926,9 +2061,13 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
         for error in row.errors:
             say("  ! Проверка неполная — " + error, "error")
         if row.identity:
-            reasons = sync_reasons(row, copies[row.identity])
-            if reasons:
-                wrapped("• Изменение веток в меню недоступно. " + " ".join(reasons), "warning")
+            reasons = sync_reasons(row, copies[row.identity], incoming=True)
+            if row.trial and row.trial.conflicts:
+                show_trial(row)
+            elif reasons:
+                wrapped("• " + " ".join(reasons), "warning")
+            elif row.trial:
+                show_trial(row)
     if catalog is not None and (not git_only or missing):
         section(f"ИЗВЕСТНЫЕ РЕПОЗИТОРИИ БЕЗ ПРИВЯЗАННОЙ КОПИИ — {len(missing)}")
         for identity, heads in missing.items():
@@ -2178,15 +2317,25 @@ def pick(title: str, pairs: list):
     return pairs[int(key)][0] if key else None
 
 
-def assert_ready(row: Repo, branch: Branch | None = None) -> None:
+def assert_ready(row: Repo, branch: Branch | None = None, *, incoming: bool = False) -> None:
     path = Path(row.path)
-    if row.readonly or row.errors or row.blockers or row.dirty:
+    trial = row.trial if incoming else None
+    if incoming and (not row.fetched or not branch or branch.name != row.current or branch.state != "behind"
+                     or not branch.remote or not branch.remote_name or row.dirty is None):
+        raise SyncError("Нет проверенного обновления текущей ветки.")
+    modules = trial and trial.modules
+    edits = trial and trial.fingerprint
+    if (row.readonly or row.errors or (trial and trial.error) or (row.dirty and not edits)
+            or any(reason != SUBMODULES or not modules for reason in row.blockers)):
         raise SyncError("Проект не допущен к изменениям. Повторите проверку.")
     if in_archive(path.resolve()) or archived_git_dir(path):
         raise SyncError("Путь ведёт в архив. Действие отменено.")
     check_destination(path, row.remote, row.identity)
-    if partial_clone(path) or status_files(path) or blockers(path):
+    if (partial_clone(path) or status_files(path) != (row.dirty if edits else [])
+            or any(reason != SUBMODULES or not modules for reason in blockers(path))):
         raise SyncError("Рабочая папка изменилась или заблокирована. Повторите проверку в пункте 11.")
+    if modules and not submodule_ff_safe(path, branch.local, branch.remote):
+        raise SyncError("Обновление затрагивает подмодули. Действие отменено.")
     if not row.current or current_branch(path) != row.current:
         raise SyncError("Текущая ветка изменилась после проверки.")
     if branch is not None:
@@ -2240,9 +2389,11 @@ def backup_branch(row: Repo, branch: Branch) -> str:
     return backup
 
 
-def apply_local(row: Repo, branch: Branch, target: str) -> None:
+def apply_local(row: Repo, branch: Branch, target: str, *, incoming: bool = False) -> None:
     path = Path(row.path)
-    assert_ready(row, branch)
+    if incoming and (target != branch.remote or row.dirty):
+        raise SyncError("Нужны проверенная цель и чистая рабочая папка.")
+    assert_ready(row, branch, incoming=incoming)
     if branch.local:
         git(path, "merge-base", "--is-ancestor", branch.local, target)
         backup_branch(row, branch)
@@ -2250,6 +2401,8 @@ def apply_local(row: Repo, branch: Branch, target: str) -> None:
     if current != row.current:
         raise SyncError("Текущая ветка изменилась перед обновлением.")
     if current == branch.name:
+        if incoming:
+            assert_ready(row, branch, incoming=True)
         git(path, "-c", "merge.autostash=false", "merge", "--ff-only", "--no-overwrite-ignore", "--no-edit", target)
     else:
         git(path, "update-ref", f"refs/heads/{branch.name}", target, branch.local)
@@ -2257,6 +2410,101 @@ def apply_local(row: Repo, branch: Branch, target: str) -> None:
         raise SyncError("После обновления коммит отличается от ожидаемого. Проверьте ветку.")
     branch.local = target
     say(f"  ✓ Локальная ветка {branch.name} обновлена до {target[:12]}", "ok")
+
+
+def show_trial(row: Repo) -> None:
+    trial = row.trial
+    if not trial:
+        return
+    if trial.conflicts:
+        show_names("  ! Конфликт локальных правок — пункт 5", trial.conflicts, "error")
+        if trial.error:
+            wrapped("  • " + trial.error, "warning")
+    elif trial.error:
+        wrapped("  • " + trial.error, "warning")
+    elif trial.modules:
+        say("  ✓ Пункт 1 обновит только основной проект. Подмодули не меняются.", "ok")
+    else:
+        say(f"  ✓ Пункт 1 — резерв и перенос правок без конфликтов. Файлов — {len(row.dirty)}.", "ok")
+
+
+def verify_incoming(row: Repo, b: Branch) -> None:
+    assert_ready(row, b, incoming=True)
+    if remote_sha(row, b.remote_name) != b.remote:
+        raise SyncError("Ветка на GitHub изменилась. Повторите проверку в пункте 11.")
+
+
+def update_with_edits(row: Repo, b: Branch, root: Path, *, github: bool = False,
+                      choices: dict[str, str] | None = None) -> bool:
+    """Резерв, повторная проба, затем только проверенные патчи без stash и reset."""
+    trial = row.trial
+    if not trial or trial.error or not trial.fingerprint or (trial.conflicts and not choices):
+        raise SyncError("Сначала проверьте локальные изменения и конфликты.")
+    path = Path(row.path)
+    if (path.resolve() != path or (path / ".git").is_symlink() or not (path / ".git").is_dir()
+            or Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path):
+        raise SyncError("Нужна основная рабочая папка с собственной .git.")
+    verify_incoming(row, b)
+    base = Path.home() / "GitHubSync-Backups" / OWNER
+    destination = base / f"{path.name}-{RUN_ID}-{uuid.uuid4().hex[:6]}" / path.name
+    check_backup_path(destination, root, path)
+    say("  Проверяю файлы перед резервным копированием…", "muted")
+    snapshot = project_snapshot(path)
+    check_backup_path(destination, root, path)
+    backup_for_conversion(path, destination, snapshot)
+    del snapshot
+
+    with tempfile.TemporaryDirectory(prefix="github-sync-update-") as tmp:
+        scratch = Path(tmp).resolve()
+        if trial_edits(row, b, scratch, choices) != trial:
+            raise SyncError("Содержимое правок изменилось. Повторите проверку в пункте 11.")
+        original, merged = scratch / "local.patch", scratch / "merged.patch"
+        carry = not github and merged.stat().st_size > 0
+        if carry:
+            expected = git(scratch, "write-tree")
+            git(scratch, "read-tree", b.remote)
+            git(scratch, "apply", "--cached", "--check", "--whitespace=nowarn", str(merged))
+            # При прерывании после fast-forward останутся и исходная копия, и результат пробы.
+            recovery = destination.parent / f"edits-{uuid.uuid4().hex[:8]}.patch"
+            with recovery.open("xb") as dst, merged.open("rb") as src:
+                shutil.copyfileobj(src, dst)
+        verify_incoming(row, b)
+        if export_patch(path, scratch / "latest.patch") != trial.fingerprint:
+            raise SyncError("Файлы изменились после подтверждения. Обновление отменено.")
+        # Применение без --3way не оставляет конфликтных маркеров и не затрагивает индекс.
+        snapshot_head = b.local
+        apply = ("apply", "--whitespace=nowarn")
+        git(path, *apply, "--reverse", "--check", str(original))
+        try:
+            git(path, *apply, "--reverse", str(original))
+            clean = replace(row, dirty=[], trial=None)
+            apply_local(clean, b, b.remote, incoming=True)
+            if status_files(path) or current_branch(path) != b.name or git(path, "rev-parse", "HEAD") != b.remote:
+                raise SyncError("После обновления рабочая папка изменилась.")
+            if carry:
+                git(path, *apply, str(merged))
+                # Сравниваем Git-деревья, чтобы учесть окончания строк и настройки diff.
+                actual = scratch / "actual.patch"
+                export_patch(path, actual)
+                git(scratch, *apply, "--cached", str(actual))
+                if git(scratch, "write-tree") != expected:
+                    raise SyncError("Результат переноса правок отличается от пробного объединения.")
+            say("  ✓ Принята версия GitHub. Исходные файлы сохранены в резерве." if github else
+                "  ✓ Обновление завершено с выбранными правками.", "ok")
+            return True
+        except (SyncError, OSError, KeyboardInterrupt):
+            say(f"  ! Обновление прервано. Проверенный резерв — {destination}", "error")
+            # При отказе fast-forward возвращаем исходные правки только в ту же чистую ветку.
+            head = git(path, "rev-parse", "HEAD")
+            if head == b.remote and carry:
+                say(f"  Ветка уже обновлена. Проверьте рабочие файлы. Патч с правками — {recovery}", "error")
+            if current_branch(path) == b.name and head == snapshot_head and not status_files(path):
+                git(path, *apply, str(original))
+                if export_patch(path, scratch / "restored.patch") == trial.fingerprint:
+                    say("  Локальные правки возвращены.", "ok")
+                else:
+                    say("  Сверьте рабочие файлы с резервом.", "error")
+            raise
 
 
 def verify_repository(identity: str, meta: dict, *, allow_archived: bool = False) -> dict:
@@ -2966,7 +3214,7 @@ def backup_for_conversion(path: Path, destination: Path, snapshot: dict) -> None
     say(f"  Сохраняю файлы и .git в {destination}…", "muted")
     shutil.copytree(path, pending, symlinks=True)
     if project_snapshot(pending) != snapshot:
-        raise SyncError("Копия не совпадает с исходными файлами. Преобразование отменено.")
+        raise SyncError("Копия не совпадает с исходными файлами. Операция отменена.")
     pending.rename(destination)
     say(f"  ✓ Резервная копия проверена — {destination}", "ok")
 
@@ -3296,6 +3544,7 @@ class Session:
                            git_only=self.git_only)
         row.readonly = row.identity in self.settings.readonly
         row.ignored = list(self.settings.ignored.get(row.identity, []))
+        check_incoming(row)
         if row.identity in self.settings.excluded:
             self.suppressed.add(row.identity)
         return row
@@ -3363,6 +3612,7 @@ class Session:
             if not (row.identity or row.unlinked):
                 continue
             path = Path(row.path)
+            row.trial = None
             try:
                 dirty = status_files(path)
             except (SyncError, OSError) as exc:
@@ -3400,19 +3650,20 @@ class Session:
                         row.branches.append(Branch(current, local=head, state="stale"))
                     else:
                         active.local = head
+            check_incoming(row)
 
     def show(self) -> None:
         self.refresh_working_files()
         show_report(self.rows, self.catalog if self.authenticated else None, self.plain, self.notices, self.missing, self.suppressed,
                     git_only=self.git_only, public_only=self.mode == "public")
 
-    def reasons(self, row: Repo) -> list[str]:
-        reasons = sync_reasons(row, sum(r.identity == row.identity for r in self.rows))
+    def reasons(self, row: Repo, *, incoming: bool = False) -> list[str]:
+        reasons = sync_reasons(row, sum(r.identity == row.identity for r in self.rows), incoming=incoming)
         if row.identity not in (self.catalog or {}) or not row.fetched or row.dirty is None:
             reasons.append("Нет полной проверки Git для этой копии.")
         return reasons
 
-    def change(self, action: str, key: str, operation, row: Repo | None = None) -> None:
+    def change(self, action: str, key: str, operation, row: Repo | None = None, *, incoming: bool = False) -> None:
         """Перепроверяем затронутую копию даже после частично выполненной операции."""
         record = {"action": action, "repo": key, "result": "interrupted"}
         if row:
@@ -3420,7 +3671,7 @@ class Session:
         self.results.append(record)
         try:
             if (self.catalog is None or key in self.settings.readonly or key in self.settings.excluded
-                    or (row and self.reasons(row))):
+                    or (row and self.reasons(row, incoming=incoming))):
                 raise SyncError("Действие недоступно. Повторите проверку.")
             record["result"] = "done" if operation() else "skipped"
             if record["result"] == "skipped" and row is None:
@@ -3445,7 +3696,8 @@ class Session:
         self.scan()
 
     def eligible(self) -> list[tuple[Repo, Branch]]:
-        return [(r, b) for r, b in self.incoming() if b.remote and not self.reasons(r)]
+        return [(r, b) for r, b in self.incoming() if b.remote and not self.reasons(r, incoming=True)
+                and not (r.trial and r.trial.conflicts)]
 
     def incoming(self) -> list[tuple[Repo, Branch]]:
         return [(row, b) for row in self.rows if (b := active_branch(row)) and b.state == "behind"]
@@ -3471,10 +3723,13 @@ class Session:
                     why.append("только проверка")
                 if not why:
                     why.append("причина в пункте 1")
+            conflict = row.trial and row.trial.conflicts
             action = "в плане" if row.path in ready else "пропуск — " + ", ".join(why)
+            if conflict:
+                action = "конфликт локальных правок — пункт 5"
             count = commit_number(b.behind) if b.behind else "GitHub впереди"
             say(f"    {Path(row.path).name} / {b.name}   ↓ {count}   {action}",
-                "warning" if why else "ok")
+                "error" if conflict else "warning" if why else "ok")
         if len(incoming) > 6:
             say(f"    Ещё проектов — {len(incoming) - 6}. Список в пункте 1.", "muted")
         say(f"  Правки вне коммитов   •   проектов — {len(dirty)}   •   файлов — {sum(len(r.dirty) for r in dirty)}", "title")
@@ -3490,6 +3745,55 @@ class Session:
         if any(r.comparison == "stale" for r in self.rows):
             say("  ! После проверки сменились ветки или коммиты. Повторите проверку в пункте 11.", "warning")
 
+    @staticmethod
+    def compare_edits(row: Repo, b: Branch, name: str | None = None) -> None:
+        paths = [":(literal)" + name] if name else [":(literal)" + line[3:] for line in row.dirty]
+        for title, commits in [("На компьютере", [b.local]), ("На GitHub", [b.local, b.remote])]:
+            say(f"  {title} относительно исходного коммита", "title")
+            say(git(Path(row.path), "diff", "--no-ext-diff", "--no-textconv", "--no-color",
+                    *commits, "--", *paths) or "  Нет изменений.")
+
+    def edit_choice(self, row: Repo, b: Branch) -> str:
+        show_working_files(row)
+        while True:
+            action = menu(row.identity + " — обновление с резервом", [
+                ("keep", "Обновить и перенести мои правки"),
+                ("diff", "Сравнить локальные и входящие правки"),
+                ("github", "Принять GitHub вместо всех локальных правок"),
+                ("skip", "Пропустить проект")], "Пропустить проект")
+            if action != "diff":
+                return action
+            self.compare_edits(row, b)
+
+    def resolve_incoming(self, row: Repo, b: Branch) -> None:
+        if row.trial.error:
+            show_trial(row)
+            self.compare_edits(row, b)
+            return
+        reasons = self.reasons(row, incoming=True)
+        if reasons:
+            raise SyncError(" ".join(reasons))
+        choices = {}
+        show_trial(row)
+        say("  Выбор заменяет весь спорный файл. Остальные правки переносятся автоматически.", "warning")
+        for name in row.trial.conflicts:
+            while True:
+                action = menu(name, [("diff", "Сравнить изменения"), ("local", "Взять мой файл целиком"),
+                                     ("github", "Взять файл с GitHub целиком")], "Отложить весь проект")
+                if not action:
+                    return
+                if action == "diff":
+                    self.compare_edits(row, b, name)
+                    continue
+                choices[name] = action
+                break
+        for name, source in choices.items():
+            say(f"  {name} — " + ("мой файл" if source == "local" else "GitHub"), "warning")
+        say("  Резерв всей папки, включая .git и игнорируемые файлы, может содержать секреты.", "warning")
+        if confirm(f"Создать резерв, обновить {row.identity} и применить выбранные версии?"):
+            self.change("resolve-update " + b.name, row.identity,
+                        lambda: update_with_edits(row, b, self.root, choices=choices), row, incoming=True)
+
     def batch(self) -> None:
         items = self.eligible()
         ready = {r.path for r, _ in items}
@@ -3498,7 +3802,10 @@ class Session:
             section(f"ПОЧЕМУ ОБНОВЛЕНИЕ ПРОПУЩЕНО — {len(skipped)}")
             for row, b in skipped:
                 say(f"  {Path(row.path).name} / {b.name}   ↓ {branch_summary(b)}", "warning")
-                wrapped(" ".join(self.reasons(row)) or "Не удалось проверить коммит на GitHub.", "muted")
+                if row.trial and row.trial.conflicts:
+                    show_trial(row)
+                else:
+                    wrapped(" ".join(self.reasons(row, incoming=True)) or "Не удалось проверить коммит на GitHub.", "muted")
             say("  В пункте 2 можно посмотреть файлы и сравнить коммиты на GitHub.", "local")
         if not items:
             if skipped:
@@ -3510,6 +3817,7 @@ class Session:
         for i, (row, branch) in enumerate(items, 1):
             say(f"  {i}. {row.identity} / {branch_label(row, branch)}", "incoming")
             say(f"     {row.path}    {branch.local[:10]} → {branch.remote[:10]}", "muted")
+            show_trial(row)
         say("  Только получение коммитов. Без публикации, слияний разошедшихся веток и удаления веток.")
         while True:
             action = menu("Обновление", [("all", "Выбрать все из плана"), ("some", "Указать номера или диапазоны проектов"),
@@ -3534,19 +3842,32 @@ class Session:
                 chosen = set(numbers)
                 items = [pair for i, pair in enumerate(items, 1) if i in chosen]
             break
+        decisions = {}
+        for row, b in items:
+            if row.dirty:
+                decisions[row.path] = self.edit_choice(row, b)
+        items = [(r, b) for r, b in items if not r.dirty or decisions[r.path] in {"keep", "github"}]
+        if not items:
+            return
         show_names("  Обновить локально", [f"{r.identity}/{b.name}" for r, b in items], "incoming")
+        for row, b in items:
+            if row.dirty:
+                label = "заменить все мои правки версией GitHub" if decisions[row.path] == "github" else "перенести мои правки"
+                say(f"  {row.identity} — создать резерв и {label}", "warning")
+        if any(r.dirty for r, _ in items):
+            say("  Резерв всей папки, включая .git и игнорируемые файлы, может содержать секреты.", "warning")
         if not confirm(f"Применить fast-forward к выбранным веткам ({len(items)})?"):
             return
         for row, b in items:
             def fast_forward() -> bool:
-                assert_ready(row, b)
-                if b.name != row.current or remote_sha(row, b.remote_name) != b.remote:
-                    raise SyncError("Ветка изменилась после составления плана. Обновление пропущено.")
-                apply_local(row, b, b.remote)
+                if row.dirty:
+                    return update_with_edits(row, b, self.root, github=decisions[row.path] == "github")
+                verify_incoming(row, b)
+                apply_local(row, b, b.remote, incoming=True)
                 return True
 
             say(f"  {row.identity} / {b.name}", "title")
-            self.change("fast-forward " + b.name, row.identity, fast_forward, row)
+            self.change("fast-forward " + b.name, row.identity, fast_forward, row, incoming=True)
         done = sum(x["result"] == "done" for x in self.results[-len(items):])
         say(f"  Обновлено {done} из {len(items)}.", "ok" if done == len(items) else "warning")
 
@@ -3925,7 +4246,10 @@ class Session:
                 say("  ! " + error, "error")
             reasons = self.reasons(row)
             if reasons:
-                wrapped("  Изменение веток отключено. " + " ".join(reasons), "warning")
+                if row.trial and not self.reasons(row, incoming=True):
+                    show_trial(row)
+                else:
+                    wrapped("  Изменение веток отключено. " + " ".join(reasons), "warning")
             b = active_branch(row)
             choices = []
             if self.maintenance_candidates(row):
@@ -4160,6 +4484,8 @@ class Session:
             label = row.identity or row.path
             if any(line[:2] in CONFLICT_CODES for line in (row.dirty or [])):
                 items.append(((row, None), f"{label} — нерешённые конфликты в рабочей папке"))
+            if row.trial and row.trial.conflicts and (active := active_branch(row)):
+                items.append(((row, active), f"{label} — конфликт при переносе правок ({len(row.trial.conflicts)})"))
             for b in row.branches:
                 if b.state in {"conflict", "diverged-clean", "diverged-unchecked", "unrelated"}:
                     items.append(((row, b), f"{label} / {branch_label(row, b)}"))
@@ -4211,13 +4537,14 @@ class Session:
         }
         incomplete = bool(self.notices or any(r.errors or r.comparison == "stale" for r in self.rows))
         counters = {}
+        actual_conflict = any(b is None or b.state in {"behind", "conflict"} for (_, b), _ in conflicts)
         for key, count in self.menu_counts(conflicts).items():
             if count is None:
                 counters[key] = ("(—)", "muted")
             elif count == 0:
                 counters[key] = ("(0)", "muted" if incomplete else "ok")
             else:
-                counters[key] = (f"({count})", "error" if key == "conflicts" else "warning")
+                counters[key] = (f"({count})", "error" if key == "conflicts" and actual_conflict else "warning")
         return menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=len(choices),
                     headings=headings, counters=counters)
 
@@ -4251,7 +4578,9 @@ class Session:
                     item = pick("Расхождения и конфликты", conflicts)
                     if item:
                         row, b = item
-                        if b:
+                        if b and b.state == "behind" and row.trial and row.trial.conflicts:
+                            self.resolve_incoming(row, b)
+                        elif b:
                             self.branch_menu(row, b)
                         else:
                             say(f"Сначала завершите текущую операцию Git в {row.path}.", "warning")

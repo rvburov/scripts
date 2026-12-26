@@ -624,6 +624,272 @@ class ArchiveScopeTests(unittest.TestCase):
         command.assert_not_called()
 
 
+class IncomingUpdateTests(unittest.TestCase):
+    """Real offline Git histories. Only the remote tip and interactive answers are stubbed."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.home / "projects"
+        self.path = self.root / "sample"
+        self.path.mkdir(parents=True)
+        self.identity = "mine/sample"
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "PROJECTS_ROOT", self.root))
+        stack.enter_context(mock.patch.object(Path, "home", return_value=self.home))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", None))
+        self.tip = stack.enter_context(mock.patch.object(sync, "remote_sha"))
+        self.out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.session = sync.Session(self.root, None, sync.Settings(), [], [], catalog={self.identity: {}})
+        self.git("init", "-q", "-b", "main", "--template=")
+        self.git("config", "user.name", "Tester")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("config", "core.autocrlf", "false")
+        self.git("remote", "add", "origin", "git@github.com:mine/sample.git")
+        self.doc = self.path / "doc file.md"
+        self.version = self.path / "версия.txt"
+        self.text = "version 2\n" + "body\n" * 10 + "old\n"
+        self.doc.write_bytes(self.text.encode())
+        self.version.write_bytes(b"2\n")
+        (self.path / ".gitignore").write_bytes(b"ignored\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "base")
+
+    def git(self, *args):
+        return sync.git(self.path, *args)
+
+    def prepare(self, *, conflict=False, submodule="", dirty=True):
+        if submodule:
+            (self.path / ".gitmodules").write_text('[submodule "dep"]\n\tpath = dep\n\turl = ./dep.git\n')
+            self.git("add", ".gitmodules")
+            self.git("update-index", "--add", "--cacheinfo", "160000", self.git("rev-parse", "HEAD"), "dep")
+            self.git("commit", "-qm", "dependency")
+            self.git("config", "diff.ignoreSubmodules", "all")
+            (self.path / "dep").mkdir(exist_ok=True)
+        base = self.git("rev-parse", "HEAD")
+        self.git("switch", "-qc", "incoming")
+        self.doc.write_bytes(self.text.replace("old", "new").replace("version 2", "version 3" if conflict else "version 2").encode())
+        self.git("add", "--", self.doc.name)
+        if submodule == "move":
+            self.git("update-index", "--add", "--cacheinfo", "160000", base, "dep")
+        elif submodule == "config":
+            (self.path / ".gitmodules").write_text('[submodule "dep"]\n\tpath = dep\n\turl = ./other.git\n')
+            self.git("add", ".gitmodules")
+        self.git("commit", "-qm", "new version")
+        tip = self.git("rev-parse", "HEAD")
+        self.git("switch", "-q", "main")
+        if dirty:
+            self.doc.write_bytes(self.text.replace("version 2", "version 1").encode())
+            self.version.write_bytes(b"1\n")
+        self.tip.return_value = tip
+        self.b = sync.Branch("main", base, "main", tip, ahead=0, behind=1, state="behind")
+        self.row = sync.Repo(str(self.path), identity=self.identity, current="main", remote="origin",
+                             remote_identity=self.identity, branches=[self.b], fetched=True,
+                             dirty=sync.status_files(self.path), blockers=sync.blockers(self.path))
+        self.session.rows = [self.row]
+        sync.check_incoming(self.row)
+        self.old = base
+
+    def batch(self, action="keep", confirm=True):
+        with mock.patch.object(sync, "menu", side_effect=["all", action]), \
+                mock.patch.object(sync, "confirm", return_value=confirm), \
+                mock.patch.object(self.session, "inspect", return_value=self.row):
+            self.session.batch()
+
+    def backup(self):
+        copies = list((self.home / "GitHubSync-Backups" / "mine").glob("*/sample"))
+        self.assertEqual(len(copies), 1, self.out.getvalue())
+        return copies[0]
+
+    def test_preserve_non_overlapping_edits_in_same_file_and_separate_file(self):
+        self.prepare()
+        self.assertTrue(self.session.eligible(), self.row.trial)
+        self.assertTrue(self.session.reasons(self.row))
+        self.assertFalse(self.session.conflicts())
+        (self.path / "ignored").write_bytes(b"private\x00")
+        self.batch()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        self.assertEqual(self.doc.read_bytes(), self.text.replace("old", "new").replace("version 2", "version 1").encode())
+        self.assertEqual(self.version.read_bytes(), b"1\n")
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+        self.assertFalse(self.git("stash", "list"))
+        backup = self.backup()
+        self.assertEqual((backup / self.doc.name).read_bytes(), self.text.replace("version 2", "version 1").encode())
+        self.assertEqual((backup / "ignored").read_bytes(), b"private\x00")
+        self.assertEqual(sync.git(backup, "rev-parse", "HEAD"), self.old)
+
+    def test_github_option_keeps_local_edits_only_in_backup(self):
+        self.prepare()
+        self.batch("github")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        self.assertFalse(sync.status_files(self.path))
+        self.assertEqual((self.backup() / self.version.name).read_bytes(), b"1\n")
+
+    def test_conflict_is_reported_without_touching_index_or_worktree(self):
+        self.prepare(conflict=True)
+        self.assertEqual(self.row.trial.conflicts, [self.doc.name], self.row.trial)
+        self.assertFalse(self.session.eligible())
+        self.assertEqual(self.session.menu_counts(self.session.conflicts())["conflicts"], 1)
+        before = sync.project_snapshot(self.path)
+        self.batch()
+        with mock.patch.object(sync, "menu", return_value=""):
+            self.session.resolve_incoming(self.row, self.b)
+        self.assertEqual(sync.project_snapshot(self.path), before)
+        self.assertFalse((self.home / "GitHubSync-Backups").exists())
+        self.doc.write_bytes(self.text.encode())
+        self.session.refresh_working_files()
+        self.assertFalse(self.session.conflicts())
+
+    def test_resolve_one_file_with_github_preserves_other_local_edits(self):
+        self.prepare(conflict=True)
+        with mock.patch.object(sync, "menu", side_effect=["diff", "github"]), \
+                mock.patch.object(sync, "confirm", return_value=True), \
+                mock.patch.object(self.session, "inspect", return_value=self.row):
+            self.session.resolve_incoming(self.row, self.b)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        self.assertIn(b"version 3", self.doc.read_bytes())
+        self.assertEqual(self.version.read_bytes(), b"1\n")
+        self.assertFalse(self.git("ls-files", "-u"))
+
+    def test_conflict_local_version_requires_confirmation(self):
+        self.prepare(conflict=True)
+        old = self.doc.read_bytes()
+        with mock.patch.object(sync, "menu", return_value="local"), \
+                mock.patch.object(sync, "confirm", side_effect=[False, True]), \
+                mock.patch.object(self.session, "inspect", return_value=self.row):
+            self.session.resolve_incoming(self.row, self.b)
+            self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+            self.session.resolve_incoming(self.row, self.b)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        self.assertEqual(self.doc.read_bytes(), old)
+        self.assertFalse(self.git("ls-files", "-u"))
+
+    def test_unchanged_submodule_is_only_allowed_for_incoming_update(self):
+        self.prepare(submodule="same", dirty=False)
+        self.assertIn(sync.SUBMODULES, self.row.blockers)
+        with self.assertRaises(sync.SyncError):
+            sync.assert_ready(self.row, self.b)
+        self.assertEqual(self.row.dirty, [])
+        self.assertTrue(self.session.eligible(), self.row.trial)
+        link = self.git("ls-tree", "HEAD", "--", "dep")
+        self.batch()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        self.assertEqual(self.git("ls-tree", "HEAD", "--", "dep"), link)
+
+    def test_changed_gitlink_is_blocked(self):
+        self.prepare(submodule="move", dirty=False)
+        self.assertFalse(self.session.eligible())
+        self.assertTrue(self.row.trial.error)
+
+    def test_changed_submodule_settings_are_blocked(self):
+        self.prepare(submodule="config", dirty=False)
+        self.assertFalse(self.session.eligible())
+        self.assertTrue(self.row.trial.error)
+
+    def test_edit_after_preview_with_unchanged_status_stops_update(self):
+        self.prepare()
+        self.version.write_bytes(b"another value\n")
+        self.batch()
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.version.read_bytes(), b"another value\n")
+
+    def test_fast_forward_failure_restores_original_unstaged_edits(self):
+        self.prepare()
+        old = self.doc.read_bytes()
+        with mock.patch.object(sync, "apply_local", side_effect=sync.SyncError("blocked")):
+            self.batch()
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.doc.read_bytes(), old)
+        self.assertEqual(self.version.read_bytes(), b"1\n")
+        self.assertFalse(self.git("diff", "--cached", "--name-only"))
+
+    def test_remote_change_after_backup_stops_before_removing_edits(self):
+        self.prepare()
+        self.tip.side_effect = [self.b.remote, self.old]
+        old = self.doc.read_bytes()
+        self.batch()
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.doc.read_bytes(), old)
+
+    def test_late_apply_failure_keeps_backup_and_recovery_patch(self):
+        self.prepare()
+        real_git = sync.git
+
+        def fail_merged(path, *args):
+            if path == self.path and args[0] == "apply" and args[-1].endswith("merged.patch"):
+                raise sync.SyncError("apply failed")
+            return real_git(path, *args)
+
+        with mock.patch.object(sync, "git", side_effect=fail_merged):
+            self.batch()
+        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.remote, self.out.getvalue())
+        saved = self.backup()
+        self.assertEqual((saved / self.version.name).read_bytes(), b"1\n")
+        patch, = saved.parent.glob("edits-*.patch")
+        self.assertIn(str(patch), self.out.getvalue())
+        self.git("apply", "--check", str(patch))
+
+    def test_modified_vs_deleted_is_visible_but_never_overwritten(self):
+        self.prepare()
+        self.b.remote = self.git("commit-tree", self.git("mktree"), "-p", self.b.local, "-m", "remove")
+        sync.check_incoming(self.row)
+        self.assertIn(self.doc.name, self.row.trial.conflicts)
+        self.assertFalse(self.session.eligible())
+        self.assertEqual(self.session.menu_counts(self.session.conflicts())["conflicts"], 1)
+        with mock.patch.object(sync, "confirm", side_effect=AssertionError("unsafe choice")):
+            self.session.resolve_incoming(self.row, self.b)
+        self.assertEqual(self.version.read_bytes(), b"1\n")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+
+    def test_menu_one_preview_and_skip_via_numbers(self):
+        self.prepare()
+        replies = ["1", "2", "1", "2", "4", "0"]
+        with mock.patch.object(sync, "prompt", side_effect=replies):
+            self.session.run(report_shown=True)
+        self.assertIn("Сравнить локальные и входящие правки", self.out.getvalue())
+        self.assertIn("+version 1", self.out.getvalue())
+        self.assertIn("+new", self.out.getvalue())
+        self.tip.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+
+    def test_menu_five_preview_and_postpone_via_numbers(self):
+        self.prepare(conflict=True)
+        replies = ["5", "1", "1", "", "0"]
+        with mock.patch.object(sync, "prompt", side_effect=replies):
+            self.session.run(report_shown=True)
+        self.assertIn("+version 3", self.out.getvalue())
+        self.assertIn("+version 1", self.out.getvalue())
+        self.tip.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+
+    def test_skip_and_cancel_leave_no_backup_or_change(self):
+        self.prepare()
+        before = sync.project_snapshot(self.path)
+        self.batch("skip")
+        self.batch(confirm=False)
+        self.tip.assert_not_called()
+        self.assertEqual(before, sync.project_snapshot(self.path))
+        self.assertFalse((self.home / "GitHubSync-Backups").exists())
+
+    def test_new_files_staging_and_readonly_stay_blocked(self):
+        self.prepare()
+        self.row.readonly = True
+        self.assertFalse(self.session.eligible())
+        self.row.readonly = False
+        self.git("add", self.doc.name)
+        self.session.refresh_working_files()
+        self.assertFalse(self.session.eligible())
+        self.git("restore", "--staged", self.doc.name)
+        (self.path / "new").write_bytes(b"new")
+        self.session.refresh_working_files()
+        self.assertFalse(self.session.eligible())
+
+
 class SyncMenuTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -687,6 +953,17 @@ class SyncMenuTests(unittest.TestCase):
             self.session.root = Path(tmp)
             self.assertEqual(self.counts()["missing"], 5)
             self.assertEqual(self.counts()["clone"], 1)
+
+    def test_only_actual_conflicts_turn_counter_red(self):
+        row = self.project("dirty", "diverged-clean")
+        with mock.patch.object(sync, "colors_enabled", return_value=True), \
+                mock.patch.object(sync, "prompt", return_value=""):
+            self.session.main_menu(self.session.conflicts())
+            self.assertNotIn("\033[1;31m(1)", self.output.getvalue())
+            row.branches[0].state = "behind"
+            row.trial = sync.UpdateTrial(fingerprint="abc", conflicts=["first", "second"])
+            self.session.main_menu(self.session.conflicts())
+            self.assertIn("\033[1;31m(1)", self.output.getvalue())
 
     def test_group_headings_colors_and_keyboard_navigation(self):
         self.project("local", "conflict", dirty=1)

@@ -13,7 +13,7 @@
 чтобы проверить его с текущей конфигурацией OpenSSH.
 
 Затем скрипт покажет полный отчёт по выбранному владельцу и меню действий.
-Пункт 8 повторяет проверку для того же владельца. Время в отчёте местное.
+Пункт 11 повторяет проверку для того же владельца. Время в отчёте местное.
 Чтобы пропустить выбор, укажите владельца явно, например
     python3 github_sync.py --owner romanburov05
 
@@ -70,14 +70,14 @@ SSH-псевдонимы проверяются через ssh -G без под�
     Для работы только через SSH, без запросов к API, используйте
         python3 github_sync.py --ssh-only
   - SSH не возвращает перечень всех закрытых репозиториев. Копии на диске
-    находятся автоматически. В пункте 4 можно запомнить недостающий адрес
+    находятся автоматически. В пункте 6 можно запомнить недостающий адрес
     в виде владелец/проект или git@github.com:владелец/проект.git без скачивания.
-    Адрес проверяется при следующих запусках. Забыть его можно в пункте 7.
+    Адрес проверяется при следующих запусках. Забыть его можно в пункте 12.
   - Если каталог недоступен, сверяются только известные адреса. Без сведений
     об ID и видимости проекта перед отправкой нужны одинаковые адреса получения
     и отправки и подтверждение вводом владелец/проект. Удаление веток GitHub
-    и обслуживание в пункте 10 требуют открытых метаданных GitHub.
-    Новый репозиторий сначала создайте на GitHub, затем добавьте его в пункте 4.
+    и обслуживание в пунктах 8 и 9 требуют открытых метаданных GitHub.
+    Новый репозиторий сначала создайте на GitHub, затем добавьте его в пункте 6.
 
 ПРОВЕРКА
   - При каждом запуске ищет проекты заново. Подходят любые имена и уровни
@@ -100,8 +100,9 @@ SSH-псевдонимы проверяются через ssh -G без под�
     и наличие конфликтов могут быть неизвестны.
     Если GitHub подтвердил новое имя по ID у выбранного владельца,
     показывает его вместо повторного предложения clone. Проверка адрес не меняет.
-    В пункте 10 для rvburov можно обновить устаревший origin и преобразовать
-    частичные копии в полные. До этого изменение веток таких копий отключено.
+    Для rvburov доступны обновление адреса origin после переименования
+    и преобразование частичной копии в полную. До этого изменение веток
+    таких копий отключено.
     Если обе стороны изменились,
     а данных для пробного слияния нет, сообщает об этом отдельно.
   - Для обычных копий загружает ветки и теги во временные Git refs. Рабочие файлы,
@@ -116,7 +117,7 @@ SSH-псевдонимы проверяются через ssh -G без под�
   - Незакоммиченные правки видны в итоговой сводке даже при совпадении коммитов.
     В меню состояние рабочих файлов перечитывается при открытии отчёта и
     возвращении в главное меню, без обращения к GitHub. После внешнего коммита
-    или переключения ветки сравнение помечается устаревшим до пункта 8.
+    или переключения ветки сравнение помечается устаревшим до пункта 11.
   - Теги сравнивает, но автоматически не синхронизирует.
 
 МЕНЮ
@@ -126,11 +127,14 @@ SSH-псевдонимы проверяются через ssh -G без под�
   В списках со страницами используйте > и < для перехода, /текст для
   поиска, / для сброса. Для подтверждения введите «да», для отмены — Enter.
 
-  Вверху показаны отставание текущих веток, причины пропусков и файлы
-  вне коммитов. Один проект может попасть в обе группы. Новые файлы
-  без отслеживания тоже входят в число локальных правок.
+  В скобках указано количество проектов в каждом разделе. Проект учитывается
+  один раз внутри пункта, даже если у него несколько копий, веток или тегов
+  с отличиями. Один проект может одновременно требовать нескольких действий.
+  Зелёный ноль означает отсутствие отличий, жёлтый счётчик показывает изменения,
+  красный — расхождения и конфликты. Прочерк означает недоступность проверки.
 
-  1. Обновление с GitHub. Сначала просмотрите план. Выберите все проекты
+  1. Получить обновления с GitHub. Учитываются все отстающие текущие ветки.
+     Показаны причины пропуска и план доступных обновлений. Выберите все проекты
      из плана или укажите номера и диапазоны, например 1-5 или 4-7,9.
      Пробелы и запятые разделяют номера, повторы учитываются один раз.
      Затем подтвердите выбранный план один раз. Обновляются только чистые
@@ -138,49 +142,44 @@ SSH-псевдонимы проверяются через ssh -G без под�
      файлов из входящих коммитов, включая удаления, применяются локально.
      Никаких отправок, клонирования, удаления веток или выбора версии конфликта.
      Если состояние изменится, конкретная операция может быть пропущена.
-  2. Выбор проекта. Первыми идут проекты с локальными правками, затем
-     с отличиями в текущей ветке. Выберите «Локальные правки», чтобы увидеть
-     список файлов, изменения в индексе и в рабочей папке. Можно открыть
-     сравнение коммитов на GitHub даже для частичной копии.
-     Просмотр истории, различий и отчёта, открытие папки
+  2. Локальные изменения. Учитываются проекты с правками вне коммитов, включая
+     новые файлы. Через «Показать все проекты» можно открыть остальные копии.
+     В карточке доступны список файлов, изменения в индексе и в рабочей папке,
+     сравнение коммитов на GitHub, просмотр истории и отчёта, открытие папки
      или страницы GitHub, работа с текущей веткой, тегами и режимом проверки.
-     Можно скачать отсутствующий тег. Перезапись и отправка тегов запрещены.
-  3. Ветки. Выберите проект и ветку. Доступные действия зависят от состояния.
+  3. Управление ветками. Сначала показаны проекты с отличиями видимых веток.
+     Через «Показать все проекты» можно перейти к совпадающим веткам.
      Получение ветки, отправка коммитов и слияние — отдельные операции.
      Удаление локальной ветки или ветки GitHub требует точной фразы и возможно
      лишь после проверки, что все её коммиты уже в основной ветке на той же
      стороне. Основная, текущая и занятые в других worktree ветки защищены.
      Удаление на GitHub защищено проверкой ожидаемого SHA (--force-with-lease).
-  4. Проекты без пары. Можно запомнить SSH-адрес, указать существующую
-     копию в другой папке для проверки либо подтвердить скачивание в свободную
-     папку. Для проекта без remote можно добавить origin существующего
-     репозитория. В обычной папке можно включить Git. Ни одно из этих действий
-     не публикует файлы и не делает первый коммит.
-     Пропуск действует один раз. Исключить проект можно до отмены в пункте 7.
-     В конце списка есть действие для скачивания нескольких репозиториев.
-  5. Показать отчёт по последней проверке без нового запроса к GitHub.
-  6. Расхождения и конфликты. Слияния готовятся в отдельной рабочей копии
+  4. Управление тегами. Выберите проект с отличиями. Можно скачать
+     отсутствующий тег. Перезапись и отправка тегов запрещены.
+  5. Расхождения и конфликты. Слияния готовятся в отдельной рабочей копии
      в Git-каталоге проекта (github-sync-worktrees). Для каждого конфликтного
      файла можно выбрать версию, исправить его вручную там или отложить.
      Чтобы продолжить, повторно выберите слияние с теми же коммитами.
      Создание коммита и перенос в локальную ветку требуют подтверждений.
      Рабочие копии слияния сохраняются, их пути печатаются в терминале.
      Незавершённые операции в основной рабочей папке нужно завершить вручную.
-  7. Отмена сохранённых настроек. Файл ~/.config/github_sync/<владелец>.json
-     создаётся при первом сохранении выбора. Действует во всех режимах,
-     в том числе при указании --root. Скрытые ветки остаются в отчёте.
-  8. Заново прочитать настройки, проверить все проекты и показать полный отчёт.
-     После отчёта снова откроется главное меню.
-  9. Скачать несколько проектов с GitHub. В отдельном плане выберите номера
+  6. Проекты без пары. Можно запомнить SSH-адрес, указать существующую
+     копию в другой папке для проверки либо подтвердить скачивание в свободную
+     папку. Для проекта без remote можно добавить origin существующего
+     репозитория. В обычной папке можно включить Git. Ни одно из этих действий
+     не публикует файлы и не делает первый коммит.
+     Пропуск действует один раз. Исключить проект можно до отмены в пункте 12.
+     В конце списка есть действие для скачивания нескольких репозиториев.
+  7. Скачать несколько проектов с GitHub. В отдельном плане выберите номера
      и диапазоны, например 1-5 или 4-7,9, затем подтвердите выбранные папки
      один раз. Занятые пути, исключённые проекты и режим «только проверка»
      пропускаются. Ошибка одного скачивания не отменяет остальные. Частично
      созданные папки автоматически не удаляются. После пакета идёт проверка.
+  8. Обновить устаревшие адреса origin после переименования на GitHub.
+  9. Преобразовать частичные копии в полные с резервным копированием.
 
-  10. Обслуживание локальных репозиториев rvburov. Выберите действие
-      1 — обновить устаревшие адреса origin после переименования на GitHub.
-      2 — преобразовать частичные копии в полные с резервированием.
-      3 — выполнить нужные действия из обоих списков. Проект показывается один раз.
+      Оба пункта обслуживания доступны для rvburov. Из карточки проекта
+      можно также выполнить оба действия вместе.
       Выберите номер (2), несколько номеров (1,3), диапазон (1-4), сочетание
       (1-3,5) или «все». Повторы не учитываются. Enter или 0 — назад.
       В пункте 2 главного меню обслуживание доступно для открытого проекта.
@@ -203,6 +202,13 @@ SSH-псевдонимы проверяются через ssh -G без под�
       ссылки сохраняются как ссылки. Скрипт догружает объекты локальной истории,
       проверяет полноту и целостность Git. Полученные объекты могут остаться
       в базе при ошибке. Рабочие файлы, ветки и теги не обновляются.
+
+  10. Показать полный отчёт по последней проверке без нового запроса к GitHub.
+  11. Повторить проверку. Заново прочитать настройки, проверить подключение
+      и проекты, показать полный отчёт и вернуться в меню.
+  12. Настройки и исключения. Файл ~/.config/github_sync/<владелец>.json
+      создаётся при первом сохранении выбора. Действует во всех режимах,
+      в том числе при указании --root. Скрытые ветки остаются в отчёте.
 
   Перед изменением существующей ветки сохраняется локальный резервный ref.
   Список копий     git for-each-ref refs/github-sync-backups/
@@ -236,6 +242,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -1118,7 +1125,7 @@ def resolve_repository(row: Repo, catalog: dict[str, dict]) -> dict:
         if not meta.get("id") or catalog.get(actual, {}).get("id") != meta["id"]:
             raise SyncError("GitHub вернул другое имя. Не удалось подтвердить совпадение ID репозитория.")
         row.notes.append(f"GitHub подтвердил переименование {row.identity} → {actual}.")
-        hint = ("Обновить его можно в пункте 10 меню." if OWNER == "rvburov" and row.remote == "origin"
+        hint = ("Обновить его можно в пункте 8 меню." if OWNER == "rvburov" and row.remote == "origin"
                 else "Обновите его перед синхронизацией.")
         row.blockers.append(f"В Git у {row.remote} остался старый адрес. {hint}")
         row.identity = actual
@@ -1835,7 +1842,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
             reached = sum(r.comparison in {"git", "git-refs"} for r in rows)
             say(f"  Локальных папок с Git — {len(rows)}   |   "
                 f"Проверено через Git — {reached} из {sum(copies.values())} с привязкой")
-            say("  Проверены только известные адреса. Добавить SSH-адрес можно в пункте 4.", "muted")
+            say("  Проверены только известные адреса. Добавить SSH-адрес можно в пункте 6.", "muted")
         else:
             listed = {key for key, meta in catalog.items() if not meta.get("git_only")}
             matched = listed & set(copies)
@@ -1844,7 +1851,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
             scope = "Открытых на GitHub" if public_only else "Доступно на GitHub"
             say(f"  Локально {len(rows)}   |   {scope} {len(listed)}   |   С обеих сторон {len(matched)}")
             if public_only:
-                say("  Закрытые проекты без местной копии можно добавить по SSH-адресу в пункте 4.", "muted")
+                say("  Закрытые проекты без местной копии можно добавить по SSH-адресу в пункте 6.", "muted")
             by_git = sum(row.git_only and bool(row.comparison) for row in rows)
             if by_git:
                 say(f"  Дополнительно проверено через Git вне каталога — {by_git}.", "muted")
@@ -2105,7 +2112,8 @@ def parse_project_numbers(value: str, total: int) -> list[int]:
     return sorted(selected)
 
 
-def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *, size: int = 9) -> str:
+def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *, size: int = 9,
+         headings: dict[str, str] | None = None, counters: dict[str, tuple[str, str]] | None = None) -> str:
     """Нумерация и выбор стрелками относятся к текущей странице."""
     if not choices:
         say("  Сейчас здесь нет доступных действий.", "muted")
@@ -2115,11 +2123,26 @@ def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *
         items = [(key, label) for key, label in choices if query in label.casefold()]
         page = items[offset:offset + size]
         section(title)
-        for i, (_, label) in enumerate(page, 1):
-            say(f"  {i}.  {label}")
+        terminal = shutil.get_terminal_size()
+        width = min(54, terminal.columns - 2)
+        # В окне на 24 строки оставляем промежутки между группами, без лишних полей.
+        spare = terminal.lines - len(page) - len(headings or {}) - 3
+        for i, (key, label) in enumerate(page, 1):
+            if headings and key in headings:
+                if spare >= len(headings) - 1 and (i > 1 or spare > len(headings)):
+                    say()
+                say("  " + headings[key], "question")
+            prefix = f" {i:>2}.  {label}"
+            if counters and key in counters:
+                number, style = counters[key]
+                say(number, style, prefix=prefix.ljust(max(len(prefix) + 1, width - len(number))))
+            else:
+                say(prefix)
         if len(choices) > size:
             say(f"  {offset + 1 if items else 0}–{offset + len(page)} из {len(items)}    "
                 "> далее   < назад   /текст поиск   / сброс", "muted")
+        if headings and spare >= len(headings):
+            say()
         say(f"  0.  {back}  (Enter)     ↑↓ выбрать пункт, Enter открыть", "muted")
         answer = prompt("Выбор", [label for _, label in page])
         if answer in {"", "0"}:
@@ -2152,7 +2175,7 @@ def assert_ready(row: Repo, branch: Branch | None = None) -> None:
         raise SyncError("Путь ведёт в архив. Действие отменено.")
     check_destination(path, row.remote, row.identity)
     if partial_clone(path) or status_files(path) or blockers(path):
-        raise SyncError("Рабочая папка изменилась или заблокирована. Повторите проверку в пункте 8.")
+        raise SyncError("Рабочая папка изменилась или заблокирована. Повторите проверку в пункте 11.")
     if not row.current or current_branch(path) != row.current:
         raise SyncError("Текущая ветка изменилась после проверки.")
     if branch is not None:
@@ -2241,7 +2264,7 @@ def push_branch(row: Repo, branch: Branch, target: str, meta: dict) -> bool:
     path = Path(row.path)
     check_destination(path, row.remote, row.identity, push=True)
     if remote_sha(row, branch.remote_name) != branch.remote:
-        raise SyncError("Ветка GitHub изменилась. Повторите проверку в пункте 8.")
+        raise SyncError("Ветка GitHub изменилась. Повторите проверку в пункте 11.")
     if row.git_only:
         if not row.fetched or row.identity != row.remote_identity or row.comparison != "git":
             raise SyncError("Для отправки нужна полная проверка адреса и веток через Git.")
@@ -2642,7 +2665,7 @@ def sync_branch(row: Repo, branch: Branch, meta: dict) -> bool:
         say("  Исходная ветка не изменена. Кандидат и worktree сохранены для просмотра.")
         return False
     if remote_sha(row, branch.remote_name) != branch.remote:
-        raise SyncError("GitHub изменился во время слияния. Вариант слияния сохранён. Повторите проверку в пункте 8.")
+        raise SyncError("GitHub изменился во время слияния. Вариант слияния сохранён. Повторите проверку в пункте 11.")
     apply_local(row, branch, target)
     branch.state = "ahead"
     say("  Слияние применено локально. Отправку на GitHub можно выбрать отдельно.", "ok")
@@ -3008,18 +3031,18 @@ class MaintenancePlan:
 
     def check_state(self, settings: Settings) -> None:
         if load_settings() != settings:
-            raise SyncError("Настройки скрипта изменились. Выберите пункт 8.")
+            raise SyncError("Настройки скрипта изменились. Выберите пункт 11.")
         if self.before and origin_config(self.row, self.row.remote_identity) != (self.original, self.before):
-            raise SyncError("Адреса или настройки Git изменились. Выберите пункт 8.")
+            raise SyncError("Адреса или настройки Git изменились. Выберите пункт 11.")
         if self.keys and conversion_config(self.row) != (self.original, self.keys):
-            raise SyncError("Настройки частичной копии изменились. Выберите пункт 8.")
+            raise SyncError("Настройки частичной копии изменились. Выберите пункт 11.")
 
 
 def new_origin_urls(row: Repo, meta: dict, before: dict[str, str]) -> dict[str, str]:
     path = Path(row.path)
     canonical = str(meta.get("full_name", row.identity))
     if canonical.lower() != row.identity:
-        raise SyncError("Имена в отчёте и в данных GitHub различаются. Выберите пункт 8.")
+        raise SyncError("Имена в отчёте и в данных GitHub различаются. Выберите пункт 11.")
     after = {}
     for key, url in before.items():
         # Заменяем только owner/name. Протокол, SSH-псевдоним, порт и суффикс сохраняются.
@@ -3054,7 +3077,7 @@ def prepare_maintenance(row: Repo, mode: str, meta: dict, root: Path, settings: 
             or (identities | {row.path}) & settings.excluded):
         raise SyncError("Проект исключён, доступен только для проверки или проверен не полностью.")
     if origin and row.remote_identity in settings.external:
-        raise SyncError("К старому имени привязана внешняя папка. Сначала снимите привязку в пункте 7.")
+        raise SyncError("К старому имени привязана внешняя папка. Сначала снимите привязку в пункте 12.")
     path = Path(row.path)
     if full:
         original, keys = conversion_config(row)
@@ -3068,7 +3091,7 @@ def prepare_maintenance(row: Repo, mode: str, meta: dict, root: Path, settings: 
             return plan
         current, before = origin_config(row, row.remote_identity)
         if current != original:
-            raise SyncError("Настройки Git изменились во время проверки. Выберите пункт 8.")
+            raise SyncError("Настройки Git изменились во время проверки. Выберите пункт 11.")
     else:
         verify_source_identity(row, meta)
         original, before = origin_config(row, row.remote_identity)
@@ -3207,6 +3230,19 @@ def active_branch(row: Repo) -> Branch | None:
     return next((b for b in row.branches if b.local and b.name == row.current), None)
 
 
+def project_count(rows: Iterable[Repo]) -> int:
+    """Один репозиторий может иметь несколько локальных копий и отличий."""
+    return len({row.identity or row.path for row in rows})
+
+
+def visible_branches(row: Repo) -> list[Branch]:
+    return [b for b in row.branches if not (b.state == "remote-only" and b.name in row.ignored)]
+
+
+def branch_differs(branch: Branch) -> bool:
+    return branch.state not in {"equal", "unknown", "stale", "unlinked", "other-upstream"}
+
+
 def branch_label(row: Repo, b: Branch) -> str:
     target = f" → {b.remote_name}" if b.remote_name and b.remote_name != b.name else ""
     star = "* " if b.local and b.name == row.current else ""
@@ -3306,7 +3342,7 @@ class Session:
         file_errors = ("Не удалось проверить рабочие файлы.", "Не удалось обновить рабочие файлы.")
         head_error = "Не удалось обновить состояние локальной ветки."
         stale = ("Локальная ветка или её коммиты изменились после проверки. "
-                 "Выберите пункт 8 для полной повторной проверки.")
+                 "Выберите пункт 11 для полной повторной проверки.")
         for row in self.rows:
             if not (row.identity or row.unlinked):
                 continue
@@ -3432,8 +3468,11 @@ class Session:
             say(f"    {Path(row.path).name}   →   {names}{more}", "local")
         if len(dirty) > 6:
             say(f"    Ещё проектов — {len(dirty) - 6}. Список в пункте 2.", "muted")
+        self.warn_if_stale()
+
+    def warn_if_stale(self) -> None:
         if any(r.comparison == "stale" for r in self.rows):
-            say("  ! После проверки сменились ветки или коммиты. Повторите проверку в пункте 8.", "warning")
+            say("  ! После проверки сменились ветки или коммиты. Повторите проверку в пункте 11.", "warning")
 
     def batch(self) -> None:
         items = self.eligible()
@@ -3609,7 +3648,7 @@ class Session:
         if identity.split("/")[1].casefold() in archived or identity in self.settings.excluded or identity in self.suppressed:
             raise SyncError("Проект исключён из проверки или совпадает по имени с папкой в archive.")
         if identity in self.settings.known:
-            say("  Адрес уже сохранён. Пункт 8 повторит проверку.", "muted")
+            say("  Адрес уже сохранён. Пункт 11 повторит проверку.", "muted")
             return
         heads, _ = fetch_ssh_refs(identity)
         if confirm(f"Найдено веток — {len(heads)}. Запомнить {identity} для проверки без скачивания?"):
@@ -3617,13 +3656,17 @@ class Session:
             settings.known.add(identity)
             self.save(settings)
 
+    def unpaired_projects(self) -> list:
+        pairs = [(("github", k), f"На GitHub   {k}") for k in self.missing]
+        pairs += [(("local", r.path), f"Без remote   {r.path}") for r in self.rows if r.unlinked]
+        pairs += [(("plain", p), f"Без Git   {p}") for p in self.plain if not Path(p).name.startswith(".")]
+        return pairs
+
     def missing_menu(self) -> None:
         choices = []
         if self.authenticated:
             choices.append((("known", ""), "Добавить проект по SSH-адресу без скачивания"))
-        choices += [(("github", k), f"На GitHub   {k}") for k in self.missing]
-        choices += [(("local", r.path), f"Без remote   {r.path}") for r in self.rows if r.unlinked]
-        choices += [(("plain", p), f"Без Git   {p}") for p in self.plain if not Path(p).name.startswith(".")]
+        choices += self.unpaired_projects()
         if self.clone_candidates():
             choices.append((("clone-many", ""), "Скачать несколько репозиториев GitHub"))
         item = pick("Проекты без пары", choices)
@@ -3642,7 +3685,7 @@ class Session:
             meta = self.catalog[key]
             choices = [("external", "Указать существующую копию в другой папке (только проверка)")]
             if key in self.settings.readonly:
-                say("  Только проверка. Ограничение можно снять в пункте 7.", "muted")
+                say("  Только проверка. Ограничение можно снять в пункте 12.", "muted")
             elif heads is not None and not meta.get("disabled"):
                 choices.append(("clone", f"Скачать в {self.root / meta.get('name', key.split('/')[1])}"))
             if heads:
@@ -3689,39 +3732,37 @@ class Session:
             if target:
                 self.change(action, target, lambda: attach_project(Path(key), target))
 
-    def maintenance_candidates(self, only: Repo | None = None) -> list[Repo]:
+    def maintenance_candidates(self, only: Repo | None = None, *, mode: str = "both") -> list[Repo]:
         if not self.authenticated or OWNER != "rvburov" or not self.catalog:
             return []
         return sorted((row for row in self.rows
                        if (only is None or row is only) and row.identity in self.catalog and not row.git_only
                        and scoped_id(row.identity) and scoped_id(row.remote_identity)
                        and not row.readonly and row.remote_identity not in self.settings.readonly
-                       and any(maintenance_actions(row, "both"))),
+                       and any(maintenance_actions(row, mode))),
                       key=lambda row: (row.identity, row.path))
 
-    def maintenance(self, only: Repo | None = None) -> None:
-        candidates = self.maintenance_candidates(only)
-        if not candidates:
-            say("  Нет доступных проектов. Для пункта 10 нужен подтверждённый ID из открытого каталога GitHub.", "muted")
-            return
-        counts = {mode: sum(any(maintenance_actions(r, mode)) for r in candidates)
-                  for mode in ("origin", "full", "both")}
-        while True:
-            mode = menu(f"ОБСЛУЖИВАНИЕ   /   {only.identity if only else OWNER}", [
-                ("origin", f"Обновить адреса origin после переименования ({counts['origin']})"),
-                ("full", f"Преобразовать частичные копии в полные с резервом ({counts['full']})"),
-                ("both", f"Оба действия по необходимости, с резервом при преобразовании ({counts['both']})"),
-            ])
+    def maintenance(self, only: Repo | None = None, *, mode: str | None = None) -> None:
+        if mode is None:
+            # В карточке одного проекта можно по-прежнему выполнить оба действия сразу.
+            choices = []
+            if self.maintenance_candidates(only, mode="origin"):
+                choices.append(("origin", "Обновить устаревший адрес origin"))
+            if self.maintenance_candidates(only, mode="full"):
+                choices.append(("full", "Преобразовать частичную копию в полную с резервом"))
+            if len(choices) == 2:
+                choices.append(("both", "Выполнить оба действия с резервом"))
+            mode = menu(f"ОБСЛУЖИВАНИЕ   /   {only.identity if only else OWNER}", choices)
             if not mode:
                 return
-            items = [r for r in candidates if any(maintenance_actions(r, mode))]
-            if not items:
-                say("  Для этого действия подходящих проектов нет.", "muted")
-                continue
-            if only is not None:
-                selected = items
-                break
-            section("ВЫБЕРИТЕ ПРОЕКТЫ")
+        items = self.maintenance_candidates(only, mode=mode)
+        if not items:
+            say("  Нет доступных проектов. Обслуживание требует подтверждённого ID в открытом каталоге rvburov.", "muted")
+            return
+        if only is not None:
+            selected = items
+        else:
+            section("ОБНОВИТЬ АДРЕСА ORIGIN" if mode == "origin" else "ПОЛНЫЕ КОПИИ С РЕЗЕРВОМ")
             for number, row in enumerate(items, 1):
                 origin, full = maintenance_actions(row, mode)
                 labels = []
@@ -3733,7 +3774,8 @@ class Session:
                 say(f"      {row.path}", "muted")
             while True:
                 try:
-                    answer = prompt("Номер, список (1,3), диапазон (1-4), 1-3,5 или «все». Enter или 0 — назад")
+                    answer = prompt("Номер, список (1,3), диапазон (1-4), 1-3,5 или «все». Enter или 0 — назад",
+                                    [row.identity for row in items])
                     if answer.casefold() in {"все", "всё", "all", "*"}:
                         selected = items
                     else:
@@ -3742,8 +3784,8 @@ class Session:
                     break
                 except SyncError as exc:
                     say("  " + str(exc), "warning")
-            if selected:
-                break
+            if not selected:
+                return
 
         section("ПРОВЕРКА ВЫБРАННЫХ ПРОЕКТОВ")
         plans = []
@@ -3751,7 +3793,7 @@ class Session:
             say(f"  [{index}/{len(selected)}] {row.identity}", "muted")
             try:
                 if sum(r.identity == row.identity for r in self.rows) != 1:
-                    raise SyncError("Найдено несколько локальных копий. Проверьте привязки в пункте 5.")
+                    raise SyncError("Найдено несколько локальных копий. Проверьте привязки в пункте 10.")
                 plan = prepare_maintenance(row, mode, self.catalog[row.identity], self.root, self.settings)
             except (OSError, SyncError) as exc:
                 say(f"  ! Пропуск {row.identity} — {exc}", "warning")
@@ -3796,7 +3838,7 @@ class Session:
                 if record.get("backup"):
                     say(f"  Резервная копия — {record['backup']}", "warning")
                 row.comparison = "stale"
-                row.errors.append("После ошибки обслуживания повторите проверку в пункте 8.")
+                row.errors.append("После ошибки обслуживания повторите проверку в пункте 11.")
                 continue
             record["result"] = "done"
             done += 1
@@ -3811,16 +3853,30 @@ class Session:
                     say(f"  ! Повторная проверка — {error}", "error")
             except (OSError, SyncError) as exc:
                 row.comparison = "stale"
-                row.errors.append(f"Повторная проверка не завершена. Выберите пункт 8. {exc}")
+                row.errors.append(f"Повторная проверка не завершена. Выберите пункт 11. {exc}")
                 say(f"  ! {row.errors[-1]}", "error")
         say(f"\n  Обслуживание завершено. Успешно — {done} из {len(selected)}. "
             f"Пропущено при проверке — {len(selected) - len(plans)}. Ошибок выполнения — {len(plans) - done}.",
             "ok" if done == len(selected) else "warning")
 
-    def projects(self, branches: bool) -> None:
+    def project_rows(self, view: str) -> list[Repo]:
+        rows = [r for r in self.rows if r.identity or r.unlinked]
+        if view == "projects":
+            return [r for r in rows if r.dirty]
+        if view == "branches":
+            return [r for r in rows if any(branch_differs(b) for b in visible_branches(r))]
+        if view == "tags":
+            return [r for r in rows if r.tags]
+        return rows
+
+    def projects(self, view: str) -> None:
         def label(row: Repo) -> str:
             b = active_branch(row)
             summary = branch_label(row, b) if b else "нет текущей ветки с коммитами"
+            if view == "branches":
+                summary = f"веток с отличиями — {sum(map(branch_differs, visible_branches(row)))}"
+            elif view == "tags":
+                summary = f"тегов с отличиями — {len(row.tags)}"
             if row.dirty:
                 summary += f"   • изменённых файлов {len(row.dirty)}"
             if self.reasons(row):
@@ -3830,19 +3886,22 @@ class Session:
                 name += f" ({row.path})"
             return f"{name}   {summary}"
 
-        def order(pair):
-            row, text = pair
-            b = active_branch(row)
-            group = 0 if row.dirty else 1 if b and b.state != "equal" else 2
-            return (0 if branches else group, text.casefold())
-
-        options = [(r, label(r)) for r in self.rows if r.identity or r.unlinked]
-        row = pick("Ветки по проектам" if branches else "Выберите проект · сначала с правками",
-                   sorted(options, key=order))
+        titles = {"projects": "Локальные изменения", "branches": "Управление ветками", "tags": "Управление тегами"}
+        rows = self.project_rows(view)
+        options = sorted(((r, label(r)) for r in rows), key=lambda item: item[1].casefold())
+        if view != "tags" and len(rows) < len(self.project_rows("all")):
+            options.append(("all", "Показать все проекты"))
+        row = pick(titles[view], options)
+        if row == "all":
+            all_rows = sorted(self.project_rows("all"), key=lambda r: r.identity or r.path)
+            row = pick("Все проекты", [(r, label(r)) for r in all_rows])
         if not row:
             return
-        if branches:
+        if view == "branches":
             self.branches(row)
+            return
+        if view == "tags":
+            self.tags(row)
             return
         while True:
             say(f"\n  {row.path}", "muted")
@@ -3877,7 +3936,7 @@ class Session:
                     choices.append(("github", "Открыть на GitHub"))
                 choices.append(("mode", mode))
             if row.unlinked:
-                say("  Добавить связь с GitHub можно в главном меню, пункт 4.", "muted")
+                say("  Добавить связь с GitHub можно в главном меню, пункт 6.", "muted")
             choices.append(("exclude", "Исключить из проверок"))
             action = menu(row.identity or Path(row.path).name, choices, size=11)
             if action == "files":
@@ -3916,8 +3975,8 @@ class Session:
                     lambda: sync_branch(row, b, self.catalog[row.identity]), row)
 
     def branches(self, row: Repo) -> None:
-        available = [b for b in row.branches if not (b.state == "remote-only" and b.name in row.ignored)]
-        available.sort(key=lambda b: (not (b.local and b.name == row.current), b.name))
+        available = visible_branches(row)
+        available.sort(key=lambda b: (not branch_differs(b), not (b.local and b.name == row.current), b.name))
         b = pick(row.identity or row.path, [(b, branch_label(row, b)) for b in available])
         if b:
             self.branch_menu(row, b)
@@ -3998,7 +4057,7 @@ class Session:
                 if any(line[column] != " " for line in tracked):
                     say(title, "title")
                     result = git(Path(row.path), "diff", "--no-ext-diff", "--no-textconv", *args, *flags, "--")
-                    say(result or "Для этого состояния Git не вернул разницу. Обновите проверку в пункте 8.")
+                    say(result or "Для этого состояния Git не вернул разницу. Обновите проверку в пункте 11.")
 
     @staticmethod
     def view(row: Repo, b: Branch) -> None:
@@ -4050,7 +4109,8 @@ class Session:
         local = refs(path, "refs/tags")
         remote = refs(path, row.fetch_prefix + "/tags")
         options = []
-        for name in sorted(set(local) | set(remote)):
+        names = set(local) | set(remote)
+        for name in sorted(names, key=lambda tag: (local.get(tag) == remote.get(tag), tag)):
             label = "совпадает" if local.get(name) == remote.get(name) else (
                 "только GitHub" if name not in local else "только локально" if name not in remote else "разные версии")
             options.append((name, f"{name} — {label}"))
@@ -4089,41 +4149,83 @@ class Session:
                     items.append(((row, b), f"{label} / {branch_label(row, b)}"))
         return items
 
+    def menu_counts(self, conflicts: list) -> dict[str, int | None]:
+        # Считаем проекты с отличиями, даже если обновление пока заблокировано.
+        counts: dict[str, int | None] = {
+            "batch": project_count(r for r, _ in self.incoming()),
+            "projects": project_count(self.project_rows("projects")),
+            "branches": project_count(self.project_rows("branches")),
+            "tags": project_count(self.project_rows("tags")),
+            "conflicts": project_count(r for (r, _), _label in conflicts),
+            "missing": len(self.unpaired_projects()),
+            "clone": len(self.clone_candidates()) if self.authenticated else None,
+            "origin": None,
+            "full": None,
+        }
+        if self.authenticated and OWNER == "rvburov" and not self.git_only:
+            for mode in ("origin", "full"):
+                counts[mode] = project_count(self.maintenance_candidates(mode=mode))
+        if not self.authenticated:
+            for key in ("batch", "branches", "tags", "conflicts", "missing"):
+                if not counts[key]:
+                    counts[key] = None
+        return counts
+
+    def main_menu(self, conflicts: list) -> str:
+        choices = [
+            ("batch", "Получить обновления с GitHub"),
+            ("projects", "Локальные изменения"),
+            ("branches", "Управление ветками"),
+            ("tags", "Управление тегами"),
+            ("conflicts", "Расхождения и конфликты"),
+            ("missing", "Проекты без пары"),
+            ("clone", "Скачать отсутствующие проекты"),
+            ("origin", "Обновить устаревшие адреса origin"),
+            ("full", "Преобразовать частичные копии в полные"),
+            ("report", "Показать полный отчёт"),
+            ("refresh", "Повторить проверку"),
+            ("settings", "Настройки и исключения"),
+        ]
+        headings = {
+            "batch": "ОБНОВЛЕНИЯ И ИЗМЕНЕНИЯ",
+            "branches": "ВЕТКИ И ТЕГИ",
+            "missing": "РЕПОЗИТОРИИ",
+            "origin": "ОБСЛУЖИВАНИЕ",
+            "report": "ПРОВЕРКА И НАСТРОЙКИ",
+        }
+        incomplete = bool(self.notices or any(r.errors or r.comparison == "stale" for r in self.rows))
+        counters = {}
+        for key, count in self.menu_counts(conflicts).items():
+            if count is None:
+                counters[key] = ("(—)", "muted")
+            elif count == 0:
+                counters[key] = ("(0)", "muted" if incomplete else "ok")
+            else:
+                counters[key] = (f"({count})", "error" if key == "conflicts" else "warning")
+        return menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=len(choices),
+                    headings=headings, counters=counters)
+
     def run(self, *, report_shown: bool = False) -> None:
+        if not report_shown and self.catalog is not None:
+            self.refresh_working_files()
+            self.overview()
+            report_shown = True
         while self.catalog is not None:
             if not report_shown:
                 self.refresh_working_files()
-                self.overview()
+                self.warn_if_stale()
             report_shown = False
             conflicts = self.conflicts()
-            orphan_count = len(self.missing) + sum(r.unlinked for r in self.rows)
-            orphan_count += sum(not Path(p).name.startswith(".") for p in self.plain)
             if self.notices or any(r.errors for r in self.rows):
-                say("  ! Проверка неполная. Подробности в пункте 5.", "error")
-            choices = [
-                ("batch", f"Обновление с GitHub — план ({len(self.eligible())}) и причины пропуска"),
-                ("projects", "Выбрать проект и разобрать локальные правки"),
-                ("branches", "Управлять ветками"),
-                ("missing", f"Проекты без пары и папки без Git ({orphan_count})"
-                            + (" • добавить SSH-адрес" if self.authenticated else "")),
-                ("report", "Показать последний отчёт без запроса к GitHub"),
-                ("conflicts", f"Расхождения и конфликты ({len(conflicts)})"),
-                ("settings", "Настройки и исключения"),
-                ("refresh", "Повторить проверку и показать полный отчёт"),
-            ]
-            if self.authenticated:
-                choices.append(("clone", "Скачать несколько проектов по SSH"))
-            if self.authenticated and OWNER == "rvburov":
-                count = len(self.maintenance_candidates())
-                choices.append(("maintenance", f"Обслуживание проектов — origin и частичные копии ({count})"))
-            choice = menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=10)
+                say("  ! Проверка неполная. Подробности в пункте 10.", "error")
+            choice = self.main_menu(conflicts)
             if not choice:
                 return
             try:
                 if choice == "batch":
                     self.batch()
-                elif choice in {"projects", "branches"}:
-                    self.projects(choice == "branches")
+                elif choice in {"projects", "branches", "tags"}:
+                    self.projects(choice)
                 elif choice == "missing":
                     self.missing_menu()
                 elif choice == "report":
@@ -4149,9 +4251,15 @@ class Session:
                     self.show()
                     report_shown = True
                 elif choice == "clone":
-                    self.clone_many()
-                elif choice == "maintenance":
-                    self.maintenance()
+                    if self.authenticated:
+                        self.clone_many()
+                    else:
+                        say("  Для скачивания подтвердите подключение по SSH.", "warning")
+                elif choice in {"origin", "full"}:
+                    if OWNER != "rvburov" or not self.authenticated or self.git_only:
+                        say("  Обслуживание доступно для rvburov с подтверждённым SSH и открытым каталогом GitHub.", "warning")
+                    else:
+                        self.maintenance(mode=choice)
             except (SyncError, OSError) as exc:
                 say(f"  ! {exc}", "error")
                 self.results.append({"action": choice, "result": "error", "error": clean_text(str(exc))})

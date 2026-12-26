@@ -497,6 +497,138 @@ class PushAddressTests(unittest.TestCase):
             self.check_address()
 
 
+class SyncMenuTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(sync, "OWNER", "rvburov"))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", sync.SSHConnection("rvburov", "github.com", ("ssh",))))
+        stack.enter_context(mock.patch.object(sync, "command", side_effect=AssertionError("unexpected process")))
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.session = sync.Session(Path("."), None, sync.Settings(), [], [], catalog={}, mode="public")
+
+    def project(self, name, state="equal", *, extra=(), tags=0, dirty=0, partial=False, renamed=False):
+        identity = f"rvburov/{name}"
+        row = sync.Repo(name, identity=identity, current="main", remote="origin",
+                        remote_identity=identity + "-old" if renamed else identity,
+                        branches=[sync.Branch("main", local="a", remote="b", state=state)],
+                        tags=[f"v{i}" for i in range(tags)], dirty=[" M local"] * dirty,
+                        blockers=[sync.PARTIAL] if partial else [])
+        row.branches.extend(sync.Branch(str(i), state=value) for i, value in enumerate(extra))
+        self.session.rows.append(row)
+        self.session.catalog[identity] = {"id": len(self.session.rows)}
+        return row
+
+    def counts(self):
+        return self.session.menu_counts(self.session.conflicts())
+
+    def test_counts_include_blocked_updates_and_count_projects_not_objects(self):
+        self.project("one", extra=["local-only"])
+        self.project("two", "behind", partial=True, renamed=True)
+        self.project("three", tags=1)
+        self.project("four", "behind", extra=["remote-only"]).blockers.append(sync.SUBMODULES)
+        self.project("five", extra=["local-only"], dirty=1)
+        self.project("six", "behind", extra=["remote-only"] * 25, tags=3, partial=True)
+        self.project("seven", extra=["remote-only"] * 8)
+        self.project("eight", "behind", extra=["local-only"] * 2, dirty=2, tags=1, partial=True)
+        self.session.plain = [".vscode"]
+        self.assertFalse(self.session.eligible())
+        self.assertEqual(self.counts(), {"batch": 4, "projects": 2, "branches": 7, "tags": 3,
+                                         "conflicts": 0, "missing": 0, "clone": 0, "origin": 1, "full": 3})
+
+    def test_conflicts_and_duplicate_copies_count_once_and_changes_refresh(self):
+        row = self.project("one", "conflict", extra=["diverged-clean", "conflict"], tags=4)
+        row.dirty = ["UU path", "AA another"]
+        copy = self.project("one", "behind", dirty=2, tags=1)
+        copy.path = "another-copy"
+        self.assertEqual(len(self.session.conflicts()), 4)
+        for key in ("conflicts", "projects", "branches", "tags"):
+            self.assertEqual(self.counts()[key], 1)
+        row.dirty = copy.dirty = []
+        self.assertEqual(self.counts()["projects"], 0)
+        hidden = self.project("hidden", extra=["remote-only", "stale", "unknown", "other-upstream"])
+        hidden.ignored = ["0"]
+        self.assertNotIn(hidden, self.session.project_rows("branches"))
+
+    def test_only_cloneable_repositories_count_toward_download(self):
+        self.session.plain = [".hidden", "plain"]
+        self.session.rows.append(sync.Repo("local", unlinked=True))
+        self.session.missing = {"rvburov/free": {}, "rvburov/readonly": {}, "rvburov/failed": None}
+        self.session.catalog = {name: {"name": name.split("/")[1]} for name in self.session.missing}
+        self.session.settings.readonly.add("rvburov/readonly")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.session.root = Path(tmp)
+            self.assertEqual(self.counts()["missing"], 5)
+            self.assertEqual(self.counts()["clone"], 1)
+
+    def test_group_headings_colors_and_keyboard_navigation(self):
+        self.project("local", "conflict", dirty=1)
+        keys = iter(["UP", "\r"])
+
+        def navigate(message, labels):
+            self.assertEqual(len(labels), 12)
+            self.assertEqual(labels[0], "Получить обновления с GitHub")
+            self.assertEqual(labels[11], "Настройки и исключения")
+            self.assertFalse(any("\033" in label for label in labels))
+            return sync.edit_line(message, labels, lambda: next(keys))
+
+        with mock.patch.object(sync, "colors_enabled", return_value=True), \
+                mock.patch.object(sync, "prompt", side_effect=navigate):
+            self.assertEqual(self.session.main_menu(self.session.conflicts()), "settings")
+        out = self.output.getvalue()
+        for header in ("ОБНОВЛЕНИЯ И ИЗМЕНЕНИЯ", "ВЕТКИ И ТЕГИ", "РЕПОЗИТОРИИ", "ОБСЛУЖИВАНИЕ",
+                       "ПРОВЕРКА И НАСТРОЙКИ"):
+            self.assertIn(f"\033[1;36m  {header}\033[0m\n", out)
+        self.assertIn("\033[32m(0)\033[0m", out)
+        self.assertIn("\033[33m(1)\033[0m", out)
+        self.assertIn("\033[1;31m(1)\033[0m", out)
+        self.assertIn("0.  Выйти  (Enter)     ↑↓ выбрать пункт, Enter открыть", out)
+
+    def test_stable_numbers_offline_no_color_and_enter_to_exit(self):
+        with mock.patch.object(sync, "SSH_ACTIVE", None), mock.patch.object(sync, "NO_COLOR", True), \
+                mock.patch.object(sync, "prompt", side_effect=["7", "8", "9", "10", "11", "12", ""]), \
+                mock.patch.object(self.session, "refresh_working_files"), \
+                mock.patch.object(self.session, "maintenance") as maintenance, \
+                mock.patch.object(self.session, "clone_many") as clone, \
+                mock.patch.object(self.session, "show") as show, \
+                mock.patch.object(sync, "load_settings", return_value=sync.Settings()), \
+                mock.patch.object(self.session, "scan") as scan, \
+                mock.patch.object(self.session, "preferences") as preferences:
+            self.session.run(report_shown=True)
+        self.assertEqual(show.call_count, 2)
+        scan.assert_called_once()
+        preferences.assert_called_once()
+        clone.assert_not_called()
+        maintenance.assert_not_called()
+        self.assertIn("(—)", self.output.getvalue())
+        self.assertNotIn("\033", self.output.getvalue())
+
+    def test_tags_and_maintenance_open_matching_projects_and_cancel(self):
+        old = self.project("old", renamed=True)
+        partial = self.project("short", partial=True)
+        tagged = self.project("tagged", tags=2)
+        with mock.patch.object(self.session, "refresh_working_files"), \
+                mock.patch.object(self.session, "tags") as tags, \
+                mock.patch.object(sync, "prepare_maintenance") as prepare, \
+                mock.patch.object(sync, "prompt", side_effect=["4", "1", "8", "", "9", "0", ""]) as prompt:
+            self.session.run(report_shown=True)
+        tags.assert_called_once_with(tagged)
+        prepare.assert_not_called()
+        self.assertEqual(prompt.call_args_list[3].args[1], [old.identity])
+        self.assertEqual(prompt.call_args_list[5].args[1], [partial.identity])
+
+    def test_other_owner_cannot_start_maintenance(self):
+        with mock.patch.object(sync, "OWNER", "other"), \
+                mock.patch.object(sync, "SSH_ACTIVE", sync.SSHConnection("other", "github.com", ("ssh",))), \
+                mock.patch.object(sync, "prompt", side_effect=["8", "9", "0"]), \
+                mock.patch.object(self.session, "refresh_working_files"), \
+                mock.patch.object(self.session, "maintenance") as perform:
+            self.session.run(report_shown=True)
+            self.assertIsNone(self.counts()["origin"])
+            self.assertIsNone(self.counts()["full"])
+            perform.assert_not_called()
+
+
 class InteractionTests(unittest.TestCase):
     """Изолированный ввод и искусственные профили без процессов Git и SSH."""
 

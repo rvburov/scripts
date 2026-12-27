@@ -1008,10 +1008,42 @@ class FileMenuTests(unittest.TestCase):
 
     def test_behind_branch_cannot_commit_and_send(self):
         self.b.state = "behind"
-        self.menu("1", "4", "1", "no push")
-        self.assertEqual(self.session.results[-1]["result"], "error")
+        self.menu("1", "4", "0", "0")
+        self.assertNotIn("Создать коммит и отправить", self.out.getvalue())
+        self.assertIn("истории веток разойдутся", self.out.getvalue())
+        self.assertFalse(self.session.results)
+        with self.assertRaisesRegex(sync.SyncError, "Отправка недоступна"):
+            self.session.commit_or_send(self.row, self.b, sync.file_edits(self.path), "no push", True)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
         self.tip.assert_not_called()
+
+    def test_abort_comment_and_cancel_commit_never_publish(self):
+        self.menu("1", "4", "1", "", "4", "1", "заголовок", "")
+        self.assertIn("Коммит отменён", self.out.getvalue())
+        self.assertEqual(self.session.results[-1]["result"], "skipped")
+        self.session.inspect.assert_not_called()
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertEqual(sync.status_files(self.path), [" M first.txt"])
+        self.login.assert_not_called()
+
+    def test_clean_ahead_shows_only_ready_commit_and_readonly_blocks_it(self):
+        self.menu("1", "3", "1", "готовый коммит", "да")
+        self.b.local = self.git("rev-parse", "HEAD")
+        self.b.state, self.b.ahead = "ahead", 1
+        self.row.dirty = []
+        self.assertEqual(self.session.menu_counts([])["projects"], 1)
+        self.row.readonly = True
+        self.out.seek(0)
+        self.out.truncate()
+        self.menu("1", "0")
+        self.assertNotIn("Отправить уже готовые", self.out.getvalue())
+        self.row.readonly = False
+        with mock.patch.object(sync, "push_branch", return_value=True) as push:
+            self.menu("1", "2")
+        self.assertEqual(push.call_args.args[2], self.b.local)
+        self.assertNotIn("Создать коммит", self.out.getvalue())
+        self.assertFalse(sync.status_files(self.path))
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.b.local)
 
     def test_readonly_and_duplicate_projects_offer_view_only(self):
         self.row.readonly = True
@@ -1064,7 +1096,7 @@ class IncomingUpdateTests(unittest.TestCase):
     def git(self, *args):
         return sync.git(self.path, *args)
 
-    def prepare(self, *, conflict=False, submodule="", dirty=True):
+    def prepare(self, *, conflict=False, submodule="", dirty=True, second_conflict=False):
         if submodule:
             (self.path / ".gitmodules").write_text('[submodule "dep"]\n\tpath = dep\n\turl = ./dep.git\n')
             self.git("add", ".gitmodules")
@@ -1076,6 +1108,9 @@ class IncomingUpdateTests(unittest.TestCase):
         self.git("switch", "-qc", "incoming")
         self.doc.write_bytes(self.text.replace("old", "new").replace("version 2", "version 3" if conflict else "version 2").encode())
         self.git("add", "--", self.doc.name)
+        if second_conflict:
+            self.version.write_bytes(b"3\n")
+            self.git("add", "--", self.version.name)
         if submodule == "move":
             self.git("update-index", "--add", "--cacheinfo", "160000", base, "dep")
         elif submodule == "config":
@@ -1272,6 +1307,42 @@ class IncomingUpdateTests(unittest.TestCase):
         self.tip.assert_not_called()
         self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
 
+    def test_second_copy_allows_comparison_without_writes_or_failed_action(self):
+        self.prepare(conflict=True)
+        other = sync.replace(self.row, path=str(self.root / "other"), trial=None)
+        self.session.rows.append(other)
+        self.assertIn(self.row.path, self.session.conflicts()[0][1])
+        with mock.patch.object(sync, "prompt", side_effect=["5", "1", "1", "0", "0"]), \
+                mock.patch.object(self.session, "refresh_working_files"), \
+                mock.patch.object(sync, "update_with_edits", side_effect=AssertionError("write")):
+            self.session.run(report_shown=True)
+        shown = self.out.getvalue()
+        self.assertIn("Только сравнение", shown)
+        self.assertIn("+version 1", shown)
+        self.assertIn("+version 3", shown)
+        self.assertNotIn("Взять мой файл", shown)
+        self.assertFalse(self.session.results)
+        self.assertFalse(self.session.eligible())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+
+    def test_two_conflicts_can_compare_all_and_postpone_everything(self):
+        self.prepare(conflict=True, second_conflict=True)
+        self.assertEqual(len(self.row.trial.conflicts), 2)
+        with mock.patch.object(sync, "SSH_ACTIVE", sync.SSHConnection("mine", "github.com", ("false",))), \
+                mock.patch.object(sync, "prompt", side_effect=["2", "1", "4", "0", "5", "1", "4", "2", "0", "0"]):
+            self.session.run(report_shown=True)
+        shown = self.out.getvalue()
+        self.assertNotIn("Создать коммит и отправить", shown)
+        self.assertIn("пункте 5", " ".join(shown.split()))
+        self.assertIn("[2/2]", shown)
+        self.assertGreaterEqual(shown.count("+version 3"), 2)
+        self.assertGreaterEqual(shown.count("+3"), 2)
+        self.assertIn("Проект отложен", shown)
+        self.tip.assert_not_called()
+        self.assertFalse(self.session.results)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.old)
+        self.assertEqual(self.version.read_bytes(), b"1\n")
+
     def test_skip_and_cancel_leave_no_backup_or_change(self):
         self.prepare()
         before = sync.project_snapshot(self.path)
@@ -1293,6 +1364,116 @@ class IncomingUpdateTests(unittest.TestCase):
         (self.path / "new").write_bytes(b"new")
         self.session.refresh_working_files()
         self.assertFalse(self.session.eligible())
+
+
+class LocalTransportTests(unittest.TestCase):
+    """Real fetch and push over Git's pack protocol. No network, credentials or user's repositories."""
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.home = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.home / "projects" / "sample"
+        self.path.mkdir(parents=True)
+        self.peer = self.home / "peer"
+        self.peer.mkdir()
+        self.remote = self.home / "server.git"
+        self.identity = "mine/sample"
+        adapter = self.home / "local transport.py"
+        # Replace only the transport. Reject other hosts, commands and repositories.
+        adapter.write_text("""import shlex, subprocess, sys
+remote, *args = sys.argv[1:]
+if '-G' in args:
+    print('user git', 'hostname github.com', 'port 22', sep=chr(10))
+elif '-T' in args:
+    print("Hi mine! You've successfully authenticated, but GitHub does not provide shell access.")
+    sys.exit(1)
+else:
+    command, repo = shlex.split(args[-1])
+    if args[-2] != 'git@github.com' or repo != 'mine/sample.git' or command not in ('git-upload-pack', 'git-receive-pack'):
+        sys.exit(2)
+    sys.exit(subprocess.call(['git', command[4:], remote]))
+""", encoding="utf-8")
+        self.out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        stack.enter_context(mock.patch.object(Path, "home", return_value=self.home))
+        stack.enter_context(mock.patch.object(sync, "PROJECTS_ROOT", self.path.parent))
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "DISPLAY_MODE", 3))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", sync.SSHConnection(
+            "mine", "github.com", (sys.executable, str(adapter), str(self.remote)))))
+        stack.enter_context(mock.patch.object(sync, "api", side_effect=AssertionError("network")))
+        self.remote.mkdir()
+        sync.git(self.remote, "init", "--bare", "-b", "main", "--template=")
+        for project in (self.path, self.peer):
+            sync.git(project, "init", "-b", "main", "--template=")
+            sync.git(project, "config", "user.name", "Tester")
+            sync.git(project, "config", "user.email", "test@example.invalid")
+            sync.git(project, "config", "core.autocrlf", "false")
+            sync.git(project, "remote", "add", "origin", "git@github.com:mine/sample.git")
+        self.filename = "Programming tasks.md"
+        for filename in (self.filename, "version.txt"):
+            (self.peer / filename).write_bytes(b"2\n")
+        sync.git(self.peer, "add", ".")
+        sync.git(self.peer, "commit", "-m", "base")
+        sync.git(self.peer, "push", "origin", "main")
+        sync.git(self.path, "fetch", "origin", "main")
+        sync.git(self.path, "merge", "--ff-only", "FETCH_HEAD")
+        self.session = sync.Session(self.path.parent, None, sync.Settings(), [], [], catalog={})
+        self.addCleanup(sync.cleanup_refs, self.session.cleanup)
+
+    def steps(self, *answers):
+        self.session.rows = [self.session.inspect(self.path)]
+        self.assertFalse(self.session.rows[0].errors)
+        with mock.patch.object(sync, "prompt", side_effect=[*answers, "0"]):
+            self.session.run(report_shown=True)
+        self.assertFalse([r for r in self.session.results if r["result"] == "error"], self.out.getvalue()[-2000:])
+
+    def test_selected_commit_cancel_then_send_without_new_edits_and_receive(self):
+        start = sync.git(self.remote, "rev-parse", "main")
+        (self.path / self.filename).write_bytes(b"local\n")
+        self.steps("2", "1", "2", "4", "1", "изменение заголовка", "да", "")
+        local = sync.git(self.path, "rev-parse", "HEAD")
+        self.assertNotEqual(local, start)
+        self.assertEqual(sync.git(self.remote, "rev-parse", "main"), start)
+        self.assertEqual(self.session.menu_counts([])["projects"], 1)
+        self.steps("2", "1", "2", self.identity)
+        self.assertEqual(sync.git(self.remote, "rev-parse", "main"), local)
+        self.assertEqual(sync.git(self.remote, "log", "-1", "--format=%s"), "изменение заголовка")
+        self.assertEqual(self.session.menu_counts([])["projects"], 0)
+        self.assertIn("Отправка подтверждена", self.out.getvalue())
+        self.assertIn("git push —", self.out.getvalue())
+        sync.git(self.peer, "fetch", "origin", "main")
+        sync.git(self.peer, "merge", "--ff-only", "FETCH_HEAD")
+        self.assertEqual((self.peer / self.filename).read_bytes(), b"local\n")
+        (self.peer / "version.txt").write_bytes(b"3\n")
+        sync.git(self.peer, "commit", "-am", "version")
+        sync.git(self.peer, "push", "origin", "main")
+        self.steps("1", "1", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), sync.git(self.remote, "rev-parse", "main"))
+        self.assertEqual((self.path / "version.txt").read_bytes(), b"3\n")
+        self.assertIn("git merge --ff-only", self.out.getvalue())
+
+    def test_two_conflicts_backup_both_and_send_only_kept_edit(self):
+        for name in (self.filename, "version.txt"):
+            (self.path / name).write_bytes(b"1\n")
+            (self.peer / name).write_bytes(b"3\n")
+        sync.git(self.peer, "commit", "-am", "v3")
+        sync.git(self.peer, "push", "origin", "main")
+        incoming = sync.git(self.remote, "rev-parse", "main")
+        self.steps("1", "5", "1", "4", "2", "3", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), incoming)
+        self.assertEqual((self.path / self.filename).read_bytes(), b"1\n")
+        self.assertEqual((self.path / "version.txt").read_bytes(), b"3\n")
+        copies = list((self.home / "GitHubSync-Backups" / "mine").glob("*/sample"))
+        self.assertEqual(len(copies), 1)
+        for name in (self.filename, "version.txt"):
+            self.assertEqual((copies[0] / name).read_bytes(), b"1\n")
+        self.steps("2", "1", "4", "1", "оставить мою правку", "да", self.identity)
+        self.assertEqual(sync.git(self.remote, "rev-parse", "main^"), incoming)
+        self.assertEqual(sync.git(self.remote, "show", "main:" + self.filename), "1")
+        self.assertEqual(sync.git(self.remote, "show", "main:version.txt"), "3")
+        self.assertFalse(sync.status_files(self.path))
+        self.assertEqual(self.session.menu_counts([])["projects"], 0)
 
 
 class SyncMenuTests(unittest.TestCase):

@@ -176,8 +176,9 @@ SSH-псевдонимы проверяются через ssh -G без под�
      Для остальных файлов коммит включает всю текущую версию или удаление.
      Перед отправкой проверьте ветку и список коммитов. Git передаёт также
      более ранние неопубликованные коммиты. Подтвердите отправку отдельно.
-     Отмена отправки сохраняет локальный коммит. Если остались правки,
-     в этом же меню можно отправить готовые коммиты без создания нового.
+     После отмены отправки коммит остаётся в пункте 2 даже без правок файлов.
+     Если есть входящие коммиты, вместо отправки в действии 4 доступно сравнение.
+     При отставании начните с пункта 1, при конфликте — с пункта 5.
      5. Вернуть выбранные отслеживаемые файлы и их индекс к последнему
      локальному коммиту после проверенной копии всей папки с .git в
      ~/GitHubSync-Backups/<логин>/. Новые файлы не удаляются.
@@ -194,8 +195,11 @@ SSH-псевдонимы проверяются через ssh -G без под�
      отсутствующий тег. Перезапись и отправка тегов запрещены.
   5. Расхождения и конфликты. При конфликте переноса локальных правок сравните
      изменения и выберите целиком свою версию или версию GitHub для каждого
-     спорного файла. Enter откладывает весь проект. До подтверждения и создания
-     резерва рабочая папка остаётся без изменений. Если на GitHub файл
+     спорного файла. При нескольких конфликтах действие 4 показывает сразу
+     все изменения в ваших файлах. Если есть несколько копий одного проекта,
+     можно только сравнить правки. Enter откладывает весь проект.
+     До подтверждения и создания резерва рабочая папка остаётся без изменений.
+     Если на GitHub файл
      удалён, сменил тип или был переименован, доступно только сравнение.
      При переносе правок рядом с резервом сохраняется edits-*.patch с
      результатом пробы. Этот файл тоже может содержать секреты.
@@ -2228,6 +2232,9 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
     active = [(row, b) for row in ordered for b in row.branches if b.local and b.name == row.current]
     section("ИТОГ ПО ТЕКУЩИМ ВЕТКАМ")
     say("  Незакоммиченные правки файлов показаны отдельно от совпадения коммитов.", "muted")
+    if any(count > 1 for count in copies.values()):
+        say(f"  Привязанных проектов — {len(copies)}. Рабочих папок этих проектов — {sum(copies.values())}. "
+            "Счётчики меню учитывают каждый проект один раз.", "muted")
     if catalog is None:
         say(f"  Локальных копий вне archive — {len(rows)}")
         say("  ! Данных GitHub нет. Отставание и конфликты с сервером не проверены.", "error")
@@ -2243,10 +2250,10 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
             hidden = (suppressed or set()) & listed - matched
             skipped = len(listed - matched - set(missing) - hidden)
             scope = "Открытых на GitHub" if public_only else "Доступно на GitHub"
-            say(f"  Локально {len(rows)}   |   {scope} {len(listed)}   |   С обеих сторон {len(matched)}")
+            say(f"  Локальных папок {len(rows)}   |   {scope} {len(listed)}   |   Из них локально {len(matched)}")
             if public_only:
                 say("  Закрытые проекты без местной копии можно добавить по SSH-адресу в пункте 6.", "muted")
-            by_git = sum(row.git_only and bool(row.comparison) for row in rows)
+            by_git = len({r.identity for r in rows if r.git_only and r.identity and r.comparison})
             if by_git:
                 say(f"  Дополнительно проверено через Git вне каталога — {by_git}.", "muted")
             if skipped:
@@ -2256,7 +2263,7 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
         compared = [b for _, b in active if b.remote and b.state != "stale"]
         equal = sum(b.state == "equal" for b in compared)
         if compared:
-            say(f"  Сравнено с GitHub — {len(compared)}. Совпадений по последнему коммиту — {equal}.",
+            say(f"  Сравнено текущих веток с GitHub — {len(compared)}. Совпадений по последнему коммиту — {equal}.",
                 "ok" if equal == len(compared) else "")
         else:
             say("  Нет сопоставленных пар текущих веток.", "warning")
@@ -2312,6 +2319,8 @@ def show_report(rows: list[Repo], catalog: dict[str, dict] | None, plain: list[s
             reasons = sync_reasons(row, copies[row.identity], incoming=True)
             if row.trial and row.trial.conflicts:
                 show_trial(row)
+                if reasons and not row.trial.error:
+                    wrapped("• Пункт 5 — только сравнение. " + " ".join(reasons), "warning")
             elif reasons:
                 wrapped("• " + " ".join(reasons), "warning")
             elif row.trial:
@@ -2513,7 +2522,7 @@ def parse_project_numbers(value: str, total: int) -> list[int]:
 FILE_HINTS = {
     "stat": "git diff --stat", "diff": "git diff", "commit": "git commit",
     "send": "git commit → git push", "undo": "git restore", "push": "git push",
-    "log": "git log", "work": "git diff",
+    "log": "git log", "work": "git diff", "compare": "git diff", "history": "git log",
 }
 SYNC_HINTS = {
     "behind": "git merge --ff-only", "ahead": "git push", "local-only": "git push",
@@ -2878,6 +2887,7 @@ def commit_files(row: Repo, b: Branch, selected: list[FileEdit], message: str) -
         say(git(path, "diff", "--no-ext-diff", "--no-textconv", "--stat", b.local, tree))
         say(f"  Комментарий — {message}", "title")
         if not confirm(f"Создать локальный коммит из выбранных файлов ({len(selected)})?"):
+            say("  Коммит отменён. Правки остались на компьютере. Отправки не было.", "muted")
             return ""
         with lesson_summary(""):  # Второй индекс нужен только для проверки уже показанного плана.
             assert_ready(row, b, local_files=True)
@@ -3920,6 +3930,12 @@ def active_branch(row: Repo) -> Branch | None:
     return next((b for b in row.branches if b.local and b.name == row.current), None)
 
 
+def has_outgoing(row: Repo) -> bool:
+    """Только активная ветка. Не добавляем в пункт 2 все старые локальные ветки."""
+    b = active_branch(row)
+    return bool(b and b.local and b.remote_name and b.state in {"ahead", "local-only"})
+
+
 def project_count(rows: Iterable[Repo]) -> int:
     """Один репозиторий может иметь несколько локальных копий и отличий."""
     return len({row.identity or row.path for row in rows})
@@ -4104,7 +4120,9 @@ class Session:
                     or (row and (self.file_reasons(row) if local_files else self.reasons(row, incoming=incoming)))):
                 raise SyncError("Действие недоступно. Повторите проверку.")
             record["result"] = "done" if operation() else "skipped"
-            if record["result"] == "skipped" and row is None:
+            if record["result"] == "skipped" and (row is None or local_files):
+                # При отмене до записи достаточно обычной локальной перепроверки меню.
+                # Если коммит уже создан, commit_or_send вернёт True даже при отмене push.
                 return
         except (SyncError, OSError) as exc:
             record.update(result="error", error=clean_text(str(exc)))
@@ -4197,25 +4215,41 @@ class Session:
             self.compare_edits(row, b)
 
     def resolve_incoming(self, row: Repo, b: Branch) -> None:
+        say(f"  {row.identity} / {b.name}   •   {row.path}", "title")
+        show_trial(row)
+        reasons = self.reasons(row, incoming=True)
         if row.trial.error:
-            show_trial(row)
             self.compare_edits(row, b)
             return
-        reasons = self.reasons(row, incoming=True)
         if reasons:
-            raise SyncError(" ".join(reasons))
-        choices = {}
-        show_trial(row)
-        say("  Выбор заменяет весь спорный файл. Остальные правки переносятся автоматически.", "warning")
-        for name in row.trial.conflicts:
+            # Ограничения на запись не мешают сравнить две уже полученные версии.
+            wrapped("  Только сравнение. " + " ".join(reasons), "warning")
             while True:
-                action = menu(name, [("diff", "Сравнить изменения"), ("local", "Взять мой файл целиком"),
-                                     ("github", "Взять файл с GitHub целиком")], "Отложить весь проект",
-                              hints={"diff": "git diff"})
+                action = menu("Просмотр без изменений", [
+                    ("compare", "Сравнить мои правки с изменениями на GitHub"),
+                    ("history", "Посмотреть коммиты и различия")], hints=FILE_HINTS)
                 if not action:
                     return
-                if action == "diff":
-                    self.compare_edits(row, b, name)
+                if action == "compare":
+                    self.compare_edits(row, b)
+                else:
+                    self.view(row, b)
+        choices = {}
+        names = row.trial.conflicts
+        say("  Выбор заменяет весь спорный файл. Остальные правки переносятся автоматически.", "warning")
+        actions = [("diff", "Сравнить изменения"), ("local", "Взять мой файл целиком"),
+                   ("github", "Взять файл с GitHub целиком")]
+        if len(names) > 1:
+            actions.append(("all-diff", "Сравнить все локальные и входящие правки в моих файлах"))
+        for i, name in enumerate(names, 1):
+            while True:
+                action = menu(f"[{i}/{len(names)}] {name}", actions, "Отложить весь проект",
+                              hints={"diff": "git diff", "all-diff": "git diff"})
+                if not action:
+                    say("  Проект отложен. Выбранные версии не применены.", "muted")
+                    return
+                if action in {"diff", "all-diff"}:
+                    self.compare_edits(row, b, name if action == "diff" else None)
                     continue
                 choices[name] = action
                 break
@@ -4225,6 +4259,8 @@ class Session:
         if confirm(f"Создать резерв, обновить {row.identity} и применить выбранные версии?"):
             self.change("resolve-update " + b.name, row.identity,
                         lambda: update_with_edits(row, b, self.root, choices=choices), row, incoming=True)
+        else:
+            say("  Обновление отменено. Выбранные версии не применены.", "muted")
 
     def batch(self) -> None:
         items = self.eligible()
@@ -4236,9 +4272,12 @@ class Session:
                 say(f"  {Path(row.path).name} / {b.name}   ↓ {branch_summary(b)}", "warning")
                 if row.trial and row.trial.conflicts:
                     show_trial(row)
+                    reasons = self.reasons(row, incoming=True)
+                    if reasons and not row.trial.error:
+                        wrapped("  Пункт 5 — только сравнение. " + " ".join(reasons), "warning")
                 else:
                     wrapped(" ".join(self.reasons(row, incoming=True)) or "Не удалось проверить коммит на GitHub.", "muted")
-            say("  В пункте 2 можно посмотреть файлы и сравнить коммиты на GitHub.", "local")
+            say("  Локальные файлы — пункт 2. Сравнение конфликтующих версий — пункт 5.", "local")
         if not items:
             if skipped:
                 say("  Все отстающие ветки пропущены. Файлы не изменялись.", "warning")
@@ -4290,6 +4329,7 @@ class Session:
         if any(r.dirty for r, _ in items):
             say("  Резерв всей папки, включая .git и игнорируемые файлы, может содержать секреты.", "warning")
         if not confirm(f"Применить fast-forward к выбранным веткам ({len(items)})?"):
+            say("  Обновление отменено. Файлы не изменены.", "muted")
             return
         for row, b in items:
             def fast_forward() -> bool:
@@ -4639,7 +4679,7 @@ class Session:
     def project_rows(self, view: str) -> list[Repo]:
         rows = [r for r in self.rows if r.identity or r.unlinked]
         if view == "projects":
-            return [r for r in rows if r.dirty]
+            return [r for r in rows if r.dirty or has_outgoing(r)]
         if view == "branches":
             return [r for r in rows if any(branch_differs(b) for b in visible_branches(r))]
         if view == "tags":
@@ -4656,11 +4696,15 @@ class Session:
                 summary = f"тегов с отличиями — {len(row.tags)}"
             if row.dirty:
                 summary += f"   • изменённых файлов {len(row.dirty)}"
-            if view == "projects" and row.dirty:
+            if view == "projects":
                 if self.file_reasons(row):
                     summary += "   [только просмотр]"
+                elif row.trial and row.trial.conflicts:
+                    summary += "   [конфликт — пункт 5]"
+                elif b and b.state == "behind":
+                    summary += "   [сначала пункт 1]"
             elif self.reasons(row):
-                summary += "   [изменение веток отключено]"
+                summary += "   [только просмотр тегов]" if view == "tags" else "   [изменение веток отключено]"
             name = row.identity or Path(row.path).name
             if sum(r.identity == row.identity for r in self.rows) > 1:
                 name += f" ({row.path})"
@@ -4668,6 +4712,9 @@ class Session:
 
         titles = {"projects": "Локальные изменения", "branches": "Управление ветками", "tags": "Управление тегами"}
         rows = self.project_rows(view)
+        count = project_count(rows)
+        if count < len(rows):
+            say(f"  Проектов — {count}. Рабочих папок — {len(rows)}. Папки одного проекта показаны отдельно.", "muted")
         options = sorted(((r, label(r)) for r in rows), key=lambda item: item[1].casefold())
         if view != "tags" and len(rows) < len(self.project_rows("all")):
             options.append(("all", "Показать все проекты"))
@@ -4683,7 +4730,7 @@ class Session:
         if view == "tags":
             self.tags(row)
             return
-        if row.dirty and not self.local_changes(row):
+        if (row.dirty or has_outgoing(row)) and not self.local_changes(row):
             return
         while True:
             say(f"\n  {row.path}", "muted")
@@ -4834,11 +4881,24 @@ class Session:
             reasons.append("Настройки исключают изменение проекта.")
         return reasons
 
+    def send_blocker(self, row: Repo, b: Branch) -> str:
+        if not self.authenticated:
+            return "Повторите проверку SSH в пункте 11."
+        if b.state == "behind":
+            if row.trial and row.trial.conflicts:
+                return "Сначала разберите конфликт локальных правок в пункте 5."
+            return "Сначала проверьте входящие изменения в пункте 1."
+        if b.state in {"conflict", "diverged-clean", "diverged-unchecked", "unrelated"}:
+            return "Сначала разберите расхождение веток в пункте 5."
+        if not b.remote_name or b.state not in {"equal", "ahead", "local-only"}:
+            return "Проверьте привязку текущей ветки в пункте 3."
+        return ""
+
     def commit_or_send(self, row: Repo, b: Branch, selected: list[FileEdit], message: str, send: bool) -> bool:
         path = Path(row.path)
         if send:
-            if not self.authenticated or not b.remote_name or b.state not in {"equal", "ahead", "local-only"}:
-                raise SyncError("Для отправки нужна проверенная ветка без входящих коммитов. См. пункты 1 и 5.")
+            if reason := self.send_blocker(row, b):
+                raise SyncError("Отправка недоступна. " + reason)
             assert_ready(row, b, local_files=True)
             check_destination(path, row.remote, row.identity, push=True)
             if remote_sha(row, b.remote_name) != b.remote:
@@ -4857,6 +4917,12 @@ class Session:
             if not target:
                 return False
         if not send:
+            if selected:
+                if reason := self.send_blocker(row, b):
+                    say("  Коммит сохранён локально. " +
+                        ("Проверьте расхождение веток в пункте 5." if b.state == "behind" else reason), "warning")
+                else:
+                    say("  Коммит сохранён локально. Для отправки откройте проект в пункте 2.", "local")
             return bool(selected)
         if not selected and b.state not in {"ahead", "local-only"}:
             raise SyncError("Нет готовых коммитов для отправки.")
@@ -4864,7 +4930,7 @@ class Session:
         try:
             current = replace(row, dirty=status_files(path))
             if not push_branch(current, branch, target, self.catalog[row.identity], local_files=True):
-                say("  Отправка отменена. Коммиты сохранены локально.", "warning")
+                say("  Отправка отменена. Коммиты сохранены локально. Повторная отправка — пункт 2.", "warning")
                 return bool(selected)
         except (SyncError, OSError):
             say(f"  Коммит {target[:12]} есть локально. Отправка не подтверждена. Выберите пункт 11.", "warning")
@@ -4878,21 +4944,44 @@ class Session:
         show_working_files(row, limit=8)
         reasons = self.file_reasons(row)
         b = active_branch(row)
-        choices = [("stat", "Статистика изменений"), ("diff", "Показать изменения по строкам")]
+        choices = []
+        if b:
+            show_status(b.state, branch_summary(b), f"  * {b.name}  ")
+        if row.dirty:
+            choices += [("stat", "Статистика изменений"), ("diff", "Показать изменения по строкам")]
+        elif b:
+            choices.append(("history", "Посмотреть коммиты и различия"))
         if reasons:
             wrapped("  Только просмотр. " + " ".join(reasons), "warning")
-        else:
-            if b.state not in {"equal", "ahead", "local-only"}:
-                say("  Перед отправкой разберите отличия текущей ветки в пунктах 1, 3 или 5.", "warning")
-            choices += [("commit", "Создать коммит"), ("send", "Создать коммит и отправить на GitHub"),
-                        ("undo", "Отменить изменения с резервной копией"), ("keep", "Оставить изменения локально")]
-            if b.state in {"ahead", "local-only"}:
+        elif b:
+            blocked = self.send_blocker(row, b)
+            if blocked:
+                wrapped("  Отправка недоступна. " + blocked, "warning")
+            if row.dirty:
+                if b.state == "behind":
+                    wrapped("  Если создать коммит сейчас, истории веток разойдутся.", "warning")
+                choices.append(("commit", "Создать коммит"))
+                # Сохраняем номер 5 у отмены правок, даже когда отправлять пока нельзя.
+                if not blocked:
+                    choices.append(("send", "Создать коммит и отправить на GitHub"))
+                elif b.state == "behind" and b.remote and row.fetched and row.trial and row.trial.fingerprint:
+                    choices.append(("compare", "Сравнить мои правки с изменениями на GitHub"))
+                else:
+                    choices.append(("history", "Посмотреть коммиты и различия"))
+                choices += [("undo", "Отменить изменения с резервной копией"), ("keep", "Оставить изменения локально")]
+            if has_outgoing(row) and not blocked:
                 choices.append(("push", "Отправить уже готовые коммиты без новых правок"))
         choices.append(("details", "Другие действия с проектом"))
         while True:
             action = menu(row.identity or path.name, choices, hints=FILE_HINTS)
             if action in {"stat", "diff"}:
                 self.file_diff(row, action)
+                continue
+            if action == "history" and b:
+                self.view(row, b)
+                continue
+            if action == "compare" and b:
+                self.compare_edits(row, b)
                 continue
             if not action or action == "keep":
                 return False
@@ -4923,6 +5012,7 @@ class Session:
             else:
                 message = prompt("Комментарий к коммиту. Enter — отмена").strip()
                 if not message:
+                    say("  Коммит отменён. Файлы не изменены.", "muted")
                     continue
                 self.change("commit and push" if action == "send" else "commit", row.identity,
                             lambda: self.commit_or_send(row, b, selected, message, action == "send"),
@@ -5015,7 +5105,12 @@ class Session:
             if sha:
                 say(f"  {side} — {sha}")
                 say(git(path, "show", "--no-show-signature", "--no-ext-diff", "--no-textconv", "-s", "--oneline", sha, "--")[:1500])
-        if name in local or self.reasons(row):
+        if name in local:
+            if name in remote and local[name] != remote[name]:
+                say("  У тегов разные SHA. Скрипт не перезаписывает существующие теги.", "warning")
+            return
+        if reasons := self.reasons(row):
+            wrapped("  Только просмотр. " + " ".join(reasons), "warning")
             return
 
         def add_tag() -> bool:
@@ -5036,6 +5131,8 @@ class Session:
         items = []
         for row in self.rows:
             label = row.identity or row.path
+            if row.identity and sum(other.identity == row.identity for other in self.rows) > 1:
+                label += f" ({row.path})"
             if any(line[:2] in CONFLICT_CODES for line in (row.dirty or [])):
                 items.append(((row, None), f"{label} — нерешённые конфликты в рабочей папке"))
             if row.trial and row.trial.conflicts and (active := active_branch(row)):

@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -1476,6 +1477,71 @@ else:
         self.assertEqual(self.session.menu_counts([])["projects"], 0)
 
 
+class TerminalColorTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.dict(os.environ, {
+            "NO_COLOR": "1", "TERM": "xterm-256color", "COLORTERM": "truecolor",
+            "TERM_PROGRAM": "Apple_Terminal", "WT_SESSION": "",
+        }))
+        stack.enter_context(mock.patch.object(sync, "NO_COLOR", False))
+        self.tty = stack.enter_context(mock.patch.object(sys, "stdout", io.StringIO()))
+        self.tty.isatty = lambda: True
+
+    def test_inherited_no_color_does_not_disable_graphite_or_modify_environment(self):
+        self.assertTrue(sync.colors_enabled())
+        label = sync.colored("Сравнение", "question")
+        self.assertEqual(label, "\033[38;2;140;189;195mСравнение\033[0m")
+        self.assertEqual(os.environ["NO_COLOR"], "1")
+        os.environ["TERM_PROGRAM"] = "Herdr"
+        del os.environ["NO_COLOR"]
+        del os.environ["COLORTERM"]
+        self.assertEqual(sync.colored("Сравнение", "question"), label)
+        os.environ["TERM_PROGRAM"] = ""
+        os.environ["WT_SESSION"] = "session"
+        self.assertEqual(sync.colored("Сравнение", "question"), label)
+
+    def test_ansi_fallbacks_keep_normal_weight_and_reset(self):
+        os.environ["COLORTERM"] = ""
+        for term, code in [("xterm-256color", "38;5;109"), ("xterm", "36")]:
+            os.environ["TERM"] = term
+            self.assertEqual(sync.colored("group", "question"), f"\033[{code}mgroup\033[0m")
+            for style in sync.STYLES:
+                label = sync.colored("value", style)
+                self.assertNotRegex(label, r"\x1b\[1[;m]")
+                self.assertTrue(label.endswith("\033[0m"))
+
+    def test_redirect_no_color_argument_and_dumb_terminal(self):
+        self.tty.isatty = lambda: False
+        self.assertEqual(sync.colored("x", "error"), "x")
+        self.tty.isatty = lambda: True
+        os.environ["TERM"] = "dumb"
+        self.assertEqual(sync.colored("x", "error"), "x")
+        os.environ["TERM"] = "xterm-256color"
+        with mock.patch.object(sync, "NO_COLOR", True):
+            self.assertEqual(sync.colored("x", "error"), "x")
+
+    def test_windows_vt_mode_enabled_temporarily(self):
+        import ctypes
+        console = mock.Mock()
+        def get_mode(handle, mode):
+            ctypes.cast(mode, ctypes.POINTER(ctypes.wintypes.DWORD))[0] = 3
+            return 1
+        console.GetConsoleMode.side_effect = get_mode
+        console.SetConsoleMode.return_value = 1
+        with mock.patch.dict(sys.modules, {"msvcrt": mock.Mock(get_osfhandle=lambda fd: 42)}), \
+                mock.patch.object(ctypes, "windll", mock.Mock(kernel32=console), create=True), \
+                mock.patch.object(self.tty, "fileno", return_value=1), \
+                mock.patch("atexit.register") as register:
+            self.assertTrue(sync.enable_windows_colors())
+            handle, mode = console.SetConsoleMode.call_args.args
+            self.assertEqual(mode, 7)
+            register.assert_called_once_with(console.SetConsoleMode, handle, 3)
+            console.SetConsoleMode.return_value = 0
+            self.assertFalse(sync.enable_windows_colors())
+
+
 class SyncMenuTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()
@@ -1543,13 +1609,14 @@ class SyncMenuTests(unittest.TestCase):
     def test_only_actual_conflicts_turn_counter_red(self):
         row = self.project("dirty", "diverged-clean")
         with mock.patch.object(sync, "colors_enabled", return_value=True), \
+                mock.patch.dict(os.environ, {"COLORTERM": "truecolor"}), \
                 mock.patch.object(sync, "prompt", return_value=""):
             self.session.main_menu(self.session.conflicts())
-            self.assertNotIn("\033[1;31m(1)", self.output.getvalue())
+            self.assertNotIn("\033[38;2;220;140;149m(1)", self.output.getvalue())
             row.branches[0].state = "behind"
             row.trial = sync.UpdateTrial(fingerprint="abc", conflicts=["first", "second"])
             self.session.main_menu(self.session.conflicts())
-            self.assertIn("\033[1;31m(1)", self.output.getvalue())
+            self.assertIn("\033[38;2;220;140;149m(1)", self.output.getvalue())
 
     def test_group_headings_colors_and_keyboard_navigation(self):
         self.project("local", "conflict", dirty=1)
@@ -1563,15 +1630,16 @@ class SyncMenuTests(unittest.TestCase):
             return sync.edit_line(message, labels, lambda: next(keys))
 
         with mock.patch.object(sync, "colors_enabled", return_value=True), \
+                mock.patch.dict(os.environ, {"COLORTERM": "truecolor"}), \
                 mock.patch.object(sync, "prompt", side_effect=navigate):
             self.assertEqual(self.session.main_menu(self.session.conflicts()), "settings")
         out = self.output.getvalue()
         for header in ("ОБНОВЛЕНИЯ И ИЗМЕНЕНИЯ", "ВЕТКИ И ТЕГИ", "РЕПОЗИТОРИИ", "ОБСЛУЖИВАНИЕ",
                        "ПРОВЕРКА И НАСТРОЙКИ"):
-            self.assertIn(f"\033[1;36m  {header}\033[0m\n", out)
-        self.assertIn("\033[32m(0)\033[0m", out)
-        self.assertIn("\033[33m(1)\033[0m", out)
-        self.assertIn("\033[1;31m(1)\033[0m", out)
+            self.assertIn(f"\033[38;2;140;189;195m  {header}\033[0m\n", out)
+        self.assertIn("\033[38;2;166;189;145m(0)\033[0m", out)
+        self.assertIn("\033[38;2;216;190;135m(1)\033[0m", out)
+        self.assertIn("\033[38;2;220;140;149m(1)\033[0m", out)
         self.assertIn("0.  Выйти  (Enter)     ↑↓ выбрать пункт, Enter открыть", out)
 
     def test_stable_numbers_offline_no_color_and_enter_to_exit(self):

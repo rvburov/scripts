@@ -36,8 +36,10 @@ SSH-псевдонимы проверяются через ssh -G без под�
     ↕           — коммиты есть с обеих сторон
     ! красный   — конфликт или ошибка проверки
     •           — примечание или ограничение синхронизации
-Цвет отключается флагом --no-color или переменной NO_COLOR. При перенаправлении
-вывода в файл и в JSON управляющие коды оформления не добавляются.
+В терминале подсветка включена даже при установленной переменной NO_COLOR.
+Палитра Herdr Graphite встроена в скрипт. Заголовки групп без жирного шрифта.
+Для запуска без подсветки укажите --no-color. Файлы, каналы, JSON и терминалы
+без поддержки цвета (TERM=dumb) получают вывод без управляющих кодов.
 
 ПОДКЛЮЧЕНИЕ НА MAC И WINDOWS
   - Нужны Python 3.10+, Git 2.38+ и OpenSSH. GitHub CLI и токены не нужны.
@@ -326,10 +328,18 @@ TIMEOUT = 120
 NO_COLOR = False
 API_MODE = "git"  # Дополнительно можно читать открытый каталог GitHub без авторизации.
 SSH_ACTIVE: SSHConnection | None = None
+# Herdr Graphite. Цвет текста в RGB, ближайший индекс xterm-256 и базовый ANSI.
+# Без SGR 1: одни терминалы делают его жирным, другие меняют оттенок.
 STYLES = {
-    "title": "1", "muted": "2", "ok": "32", "local": "36",
-    "incoming": "33", "warning": "33", "error": "1;31", "question": "1;36",
+    "title":    ("38;2;210;212;217", "38;5;252", "22"),
+    "muted":    ("38;2;152;153;155", "38;5;246", "2"),
+    "ok":       ("38;2;166;189;145", "38;5;144", "32"),
+    "local":    ("38;2;140;189;195", "38;5;109", "36"),
+    "warning":  ("38;2;216;190;135", "38;5;180", "33"),
+    "error":    ("38;2;220;140;149", "38;5;174", "31"),
 }
+STYLES["question"] = STYLES["local"]
+STYLES["incoming"] = STYLES["warning"]
 
 
 class SyncError(Exception):
@@ -344,14 +354,50 @@ def clean_text(value: str) -> str:
 
 
 def colors_enabled() -> bool:
-    return (sys.stdout.isatty() and not NO_COLOR and "NO_COLOR" not in os.environ
-            and os.environ.get("TERM") != "dumb")
+    # Решение относится только к нашему выводу. Окружение Git и SSH не меняем.
+    return sys.stdout.isatty() and not NO_COLOR and os.environ.get("TERM") != "dumb"
+
+
+def terminal_style(style: str) -> str:
+    rgb, indexed, basic = STYLES[style]
+    term = os.environ.get("TERM", "").lower()
+    if (os.environ.get("COLORTERM", "").lower() in {"truecolor", "24bit"}
+            or term.endswith(("-direct", "-truecolor")) or os.environ.get("WT_SESSION")
+            or os.environ.get("TERM_PROGRAM", "").lower() in {"herdr", "herdr-app"}):
+        return rgb
+    if "256color" in term or (os.name == "nt" and not term):
+        return indexed
+    return basic
+
+
+def enable_windows_colors() -> bool:
+    """Включаем обработку ANSI только для консоли текущего запуска."""
+    import atexit
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    try:
+        console = ctypes.windll.kernel32
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdout.fileno()))
+        mode = wintypes.DWORD()
+        if not console.GetConsoleMode(handle, ctypes.byref(mode)):
+            # У псевдотерминалов Git Bash может не быть дескриптора консоли Win32.
+            return bool(os.environ.get("TERM") or os.environ.get("WT_SESSION"))
+        vt = 0x0001 | 0x0004  # ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        if mode.value & vt != vt:
+            if not console.SetConsoleMode(handle, mode.value | vt):
+                return False
+            atexit.register(console.SetConsoleMode, handle, mode.value)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def colored(value: str, style: str) -> str:
     # Сначала очищаем внешние данные, затем добавляем только наши управляющие коды.
     text = clean_text(value)
-    return f"\033[{STYLES[style]}m{text}\033[0m" if style and colors_enabled() else text
+    return f"\033[{terminal_style(style)}m{text}\033[0m" if style and colors_enabled() else text
 
 
 def say(value: str = "", style: str = "", *, prefix: str = "") -> None:
@@ -5280,6 +5326,8 @@ def main() -> int:
     parser.add_argument("--no-color", action="store_true", help="отключить цвет и выделение текста")
     args = parser.parse_args()
     NO_COLOR = args.no_color
+    if os.name == "nt" and colors_enabled():
+        NO_COLOR = not enable_windows_colors()
     if args.no_gh:
         say("GitHub CLI для работы скрипта не требуется.", "muted")
     if (args.depth is not None and args.depth < 1) or args.timeout < 1:

@@ -624,6 +624,188 @@ class ArchiveScopeTests(unittest.TestCase):
         command.assert_not_called()
 
 
+class LearningModeTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.base = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        self.profile = self.base / "config"
+        stack.enter_context(mock.patch.object(sync, "CONFIG_DIR", self.profile))
+        stack.enter_context(mock.patch.object(sync, "DISPLAY_MODE", 3))
+        stack.enter_context(mock.patch.object(sync, "NO_COLOR", True))
+        stack.enter_context(mock.patch.object(sync, "OWNER", "mine"))
+        stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", None))
+        self.output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.session = sync.Session(self.base, None, sync.Settings(), [], [], catalog={})
+
+    def output_since_last_call(self):
+        value = self.output.getvalue()
+        self.output.seek(0)
+        self.output.truncate()
+        return value
+
+    def test_settings_menu_persists_across_accounts_no_git_or_rescan(self):
+        self.assertEqual(sync.read_display_mode(), 3)
+        self.assertFalse(self.profile.exists())
+        with mock.patch.object(sync, "prompt", side_effect=["12", "1", "4", "0"]), \
+                mock.patch.object(sync, "command", side_effect=AssertionError("unexpected Git command")), \
+                mock.patch.object(self.session, "scan", side_effect=AssertionError("unexpected scan")), \
+                mock.patch.object(self.session, "refresh_working_files", side_effect=AssertionError("unexpected refresh")):
+            self.session.run(report_shown=True)
+        self.assertEqual(sync.DISPLAY_MODE, 4)
+        with mock.patch.object(sync, "OWNER", "another"):
+            self.assertEqual(sync.read_display_mode(), 4)
+        self.assertEqual([p.name for p in self.profile.iterdir()], ["_display.json"])
+        with mock.patch.object(sync, "prompt", side_effect=["1", ""]):
+            self.session.preferences()
+        self.assertEqual(sync.read_display_mode(), 4)
+        for mode in (1, 2, 3):
+            with mock.patch.object(sync, "prompt", side_effect=["1", str(mode)]):
+                self.session.preferences()
+            self.assertEqual(sync.DISPLAY_MODE, mode)
+            self.assertEqual(sync.read_display_mode(), mode)
+
+    def test_saved_mode_applies_before_first_command_on_next_launch(self):
+        sync.write_config(self.profile / "_display.json", {"mode": 4})
+        argv = ["github_sync.py", "check", "--root", str(self.base), "--no-color"]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sync, "PROJECTS_ROOT", self.base), \
+                mock.patch.object(sync, "TIMEOUT", 120), mock.patch.object(sync, "detect_owner", side_effect=EOFError), \
+                mock.patch.object(sync.shutil, "which", return_value="git"), \
+                mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, "git version 2.47.1", "")) as run:
+            self.assertEqual(sync.main(), 0)
+            self.assertEqual(sync.DISPLAY_MODE, 4)
+            self.assertIn("$ git --version", self.output.getvalue())
+            self.assertEqual(run.call_count, 1)
+
+    def test_main_menu_hint_does_not_change_number_or_remove_count_on_small_screen(self):
+        from os import terminal_size
+        with mock.patch.object(sync.shutil, "get_terminal_size", return_value=terminal_size((48, 24))), \
+                mock.patch.object(sync, "prompt", return_value="1"):
+            self.assertEqual(self.session.main_menu([]), "batch")
+        out = self.output.getvalue()
+        self.assertIn("(git merge --ff-only)", out)
+        self.assertIn("(git status)", out)
+        self.assertIn("(0)", out)
+        self.assertIn("↑↓ выбрать пункт", out)
+
+    def test_learning_labels_for_common_actions(self):
+        for args, label in [
+            (["git", "-c", "x=y", "clone", "--", "url", "dir"], "git clone"),
+            (["git", "--literal-pathspecs", "add", "--all"], "git add"),
+            (["git", "commit", "-m", "text"], "git commit"),
+            (["git", "-c", "x=y", "push", "--no-follow-tags"], "git push"),
+            (["git", "merge", "--ff-only", "sha"], "git merge --ff-only"),
+            (["git", "fetch", "--no-filter"], "git fetch --no-filter"),
+            (["git", "worktree", "add", "--detach"], "git worktree add"),
+            (["git", "update-ref", "refs/tags/v1", "sha"], "git update-ref"),
+            (["ssh", "-T", "--", "git@github.com"], "ssh -T"),
+        ]:
+            with self.subTest(args=args):
+                self.assertEqual(sync.short_command(args, False)[0], label)
+
+    def test_invalid_mode_and_write_error_do_not_change_session(self):
+        for value in (True, 0, 5, "4", None):
+            with mock.patch.object(sync, "read_config", return_value={"mode": value}), self.assertRaises(sync.SyncError):
+                sync.read_display_mode()
+        with mock.patch.object(sync, "prompt", return_value="4"), \
+                mock.patch.object(sync, "write_config", side_effect=sync.SyncError("cannot write")), \
+                self.assertRaises(sync.SyncError):
+            sync.choose_display_mode()
+        self.assertEqual(sync.DISPLAY_MODE, 3)
+
+    def test_same_operation_in_four_modes_preserves_selection_and_argv(self):
+        path = self.base / "project with spaces"
+        choices = [("diff", "Различия"), ("send", "Отправить")]
+        expected = ["git", "-C", str(path), "-c", "submodule.recurse=false", "diff", "--cached", "--stat"]
+        for mode in (1, 2, 3, 4):
+            sync.DISPLAY_MODE = mode
+            with self.subTest(mode=mode), mock.patch.object(sync, "prompt", return_value="1") as prompt, \
+                    mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "OK", "")) as run:
+                self.assertEqual(sync.menu("Тест", choices, hints=sync.FILE_HINTS), "diff")
+                self.assertEqual(prompt.call_args.args[1], ["Различия", "Отправить"])
+                self.assertEqual(sync.git(path, "diff", "--cached", "--stat"), "OK")
+                self.assertEqual(run.call_count, 1)
+                self.assertEqual(run.call_args.args[0], expected)
+                out = self.output_since_last_call()
+                self.assertEqual("(git diff)" in out, mode >= 2)
+                self.assertEqual("(git commit → git push)" in out, mode >= 2)
+                self.assertEqual("✓ git diff --cached --stat" in out, mode == 3)
+                self.assertEqual("$ git -C" in out, mode == 4)
+                self.assertEqual("submodule.recurse=false" in out, mode == 4)
+                self.assertNotIn("\033", out)
+
+    def test_actual_diff_sequence_does_not_invent_staged_changes(self):
+        row = sync.Repo(str(self.base), dirty=[" M doc"])
+        with mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "diff body", "")):
+            sync.Session.file_diff(row, "diff")
+            out = self.output_since_last_call()
+            self.assertNotIn("--cached", out)
+            self.assertIn("git diff —", out)
+            row.dirty = ["MM doc"]
+            sync.Session.file_diff(row, "diff")
+            out = self.output_since_last_call()
+            self.assertLess(out.index("git diff --cached"), out.index("git diff —"))
+
+    def test_automatic_checks_group_only_in_short_mode(self):
+        with mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            for mode in (3, 4):
+                sync.DISPLAY_MODE = mode
+                with sync.lesson_summary("Сканирование"):
+                    for _ in range(3):
+                        sync.command(["status"], self.base)
+                        sync.command(["-c", "key=value", "fetch", "--no-tags"], self.base)
+                out = self.output_since_last_call()
+                if mode == 3:
+                    self.assertLess(out.index("git status ×3"), out.index("git fetch ×3"))
+                else:
+                    self.assertEqual(out.count("$ git -C"), 6)
+                    self.assertEqual(out.count("fetch --no-tags"), 3)
+            self.assertEqual(run.call_count, 12)
+
+    def test_full_mode_does_not_expose_secrets_or_command_output(self):
+        sync.DISPLAY_MODE = 4
+        with mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "hidden-output", "")):
+            sync.command(["git", "-c", "http.extraHeader=Authorization: Bearer secret-header", "fetch",
+                          "https://user:secret-url@github.com/proj?token=secret-param"])
+            sync.command(["ssh", "-i", "private-key-path", "-T", "git@github.com"])
+            sync.command(["commit", "-m", "private-comment"], self.base, index_file=self.base / "index",
+                         input_text="hidden-input")
+            sync.command(["git", "fetch", "ghp_abcdef123456", "github_pat_abcdef123456", "\033[31m"])
+        out = self.output.getvalue()
+        for private in ("secret-header", "secret-url", "secret-param", "private-key-path", "private-comment",
+                        "hidden-input", "hidden-output", "abcdef123456", "\033"):
+            self.assertNotIn(private, out)
+        self.assertIn("временный индекс", out)
+        self.assertIn("stdin", out)
+
+    def test_full_mode_reports_expected_nonzero_and_failure_without_false_success(self):
+        sync.DISPLAY_MODE = 4
+        with mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            self.assertEqual(sync.command(["ssh", "-T", "git@github.com"], ok=(0, 1)).returncode, 1)
+        self.assertNotIn("Ошибка", self.output_since_last_call())
+        with mock.patch.object(sync.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "failed")), \
+                self.assertRaises(sync.SyncError):
+            sync.git(self.base, "push")
+        out = self.output_since_last_call()
+        self.assertIn("Ошибка", out)
+        self.assertIn("128", out)
+        self.assertNotIn("✓", out)
+        with mock.patch.object(sync.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 1)), \
+                self.assertRaises(sync.SyncError):
+            sync.git(self.base, "fetch")
+        self.assertIn("Ошибка", self.output_since_last_call())
+
+    def test_disabled_mode_has_no_hints_and_preserves_project_counts(self):
+        sync.DISPLAY_MODE = 1
+        with mock.patch.object(sync, "prompt", return_value="12"):
+            self.assertEqual(self.session.main_menu([]), "settings")
+        out = self.output.getvalue()
+        self.assertNotIn("(git ", out)
+        self.assertIn("(0)", out)
+        self.assertIn("↑↓ выбрать пункт", out)
+
+
 class FileMenuTests(unittest.TestCase):
     """Use local Git repositories. No GitHub or SSH connection is made."""
 

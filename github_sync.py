@@ -17,11 +17,11 @@
 Чтобы пропустить выбор, укажите владельца явно, например
     python3 github_sync.py --owner romanburov05
 
-При перенаправлении ввода или вывода запуск без команды даёт только отчёт.
+При перенаправлении ввода или вывода запуск без команды даёт отчёт без меню.
 Если не задан --owner, в этом случае нужен один однозначный владелец по Git remote.
 
 Сохранены и короткие варианты запуска
-    python3 github_sync.py check     только отчёт
+    python3 github_sync.py check     проверка без меню
     python3 github_sync.py sync      проверка и меню с краткой сводкой
 
 Для check и sync без --owner владелец также определяется по Git remote.
@@ -122,6 +122,21 @@ SSH-псевдонимы проверяются через ssh -G без под�
     или переключения ветки сравнение помечается устаревшим до пункта 11.
   - Теги сравнивает, но автоматически не синхронизирует.
 
+ОБУЧАЮЩИЙ РЕЖИМ
+  Настройки и исключения → 1. Обучающий режим (главное меню → 12 → 1).
+  1. Выключено. Обычный интерфейс без подсказок и вывода команд.
+  2. Краткие подсказки в скобках рядом с действиями меню.
+  3. Подсказки и последовательность основных команд с пояснениями (по умолчанию).
+     При проверке многих проектов повторы сгруппированы по первому вызову.
+  4. Подсказки и полные команды Git, SSH и других программ, запущенных скриптом.
+     Перед запуском видны аргументы, после — результат. Ненулевой код иногда
+     ожидаем, например ssh -T при успешном входе на GitHub возвращает 1.
+  В подробном выводе скрываются текст коммита, путь к закрытому SSH-ключу
+  и распознанные секреты. Окружение и данные stdin не печатаются. Локальные
+  пути и имена проектов видны. Не копируйте служебные вызовы вслепую.
+  Настройка сохраняется на компьютере в ~/.config/github_sync/_display.json
+  для всех аккаунтов и обеих копий. На подтверждения и действия она не влияет.
+
 МЕНЮ
   Открывается после проверки, без автоматических обновлений.
   Введите номер или выберите пункт стрелками ↑ ↓ и нажмите Enter.
@@ -129,7 +144,7 @@ SSH-псевдонимы проверяются через ssh -G без под�
   В списках со страницами используйте > и < для перехода, /текст для
   поиска, / для сброса. Для подтверждения введите «да», для отмены — Enter.
 
-  В скобках указано количество проектов в каждом разделе. Проект учитывается
+  Число в скобках показывает количество проектов в разделе. Проект учитывается
   один раз внутри пункта, даже если у него несколько копий, веток или тегов
   с отличиями. Один проект может одновременно требовать нескольких действий.
   Зелёный ноль означает отсутствие отличий. Жёлтый счётчик показывает изменения
@@ -272,6 +287,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from collections.abc import Iterable
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -328,12 +344,14 @@ def colors_enabled() -> bool:
             and os.environ.get("TERM") != "dumb")
 
 
-def say(value: str = "", style: str = "", *, prefix: str = "") -> None:
+def colored(value: str, style: str) -> str:
     # Сначала очищаем внешние данные, затем добавляем только наши управляющие коды.
     text = clean_text(value)
-    if style and colors_enabled():
-        text = f"\033[{STYLES[style]}m{text}\033[0m"
-    print(clean_text(prefix) + text, flush=True)
+    return f"\033[{STYLES[style]}m{text}\033[0m" if style and colors_enabled() else text
+
+
+def say(value: str = "", style: str = "", *, prefix: str = "") -> None:
+    print(clean_text(prefix) + colored(value, style), flush=True)
 
 
 def show_scan_header(started: datetime) -> None:
@@ -354,6 +372,166 @@ def wrapped(value: str, style: str) -> None:
 
 def show_names(label: str, names: list[str], style: str = "muted") -> None:
     wrapped(f"{label} — {', '.join(names)}", style)
+
+
+# Режимы 2–4 используют подсказки в меню. Только 3 и 4 показывают запуск команд.
+DISPLAY_MODES = {
+    1: "Выключено",
+    2: "Краткие подсказки в меню",
+    3: "Подсказки и последовательность команд",
+    4: "Полные фактические команды",
+}
+DEFAULT_DISPLAY_MODE = 3
+DISPLAY_MODE = DEFAULT_DISPLAY_MODE
+_lesson_counts: Counter | None = None
+
+
+@contextmanager
+def lesson_summary(title: str):
+    """В массовой проверке показываем шаги в порядке первого вызова, с числом повторов."""
+    global _lesson_counts
+    if DISPLAY_MODE != 3 or _lesson_counts is not None:
+        yield
+        return
+    _lesson_counts = Counter()
+    try:
+        yield
+    finally:
+        counts, _lesson_counts = _lesson_counts, None
+        if title and counts:
+            say(f"  {title} · основные команды", "muted")
+            for (name, meaning), total in counts.items():
+                repeat = f" ×{total}" if total > 1 else ""
+                say(f"    {name}{repeat} — {meaning}", "local")
+
+
+def short_command(argv: list[str], temporary_index: bool) -> tuple[str, str] | None:
+    """Учебное обозначение фактического шага. Служебные проверки доступны в режиме 4."""
+    program = Path(argv[0]).stem.lower()
+    if program == "ssh":
+        if "-T" in argv:
+            return "ssh -T", "проверка входа на GitHub"
+        return None
+    if program != "git":
+        return None
+    pos = 1
+    while pos < len(argv) and argv[pos] in {"-C", "-c", "--literal-pathspecs"}:
+        pos += 1 if argv[pos] == "--literal-pathspecs" else 2
+    if pos >= len(argv):
+        return None
+    op, args = argv[pos], argv[pos + 1:]
+    flags = args[:args.index("--")] if "--" in args else args
+    if op == "diff":
+        if "--check" in flags:
+            return ("git diff --cached --check" if "--cached" in flags else "git diff --check",
+                    "проверка пробелов и маркеров конфликтов")
+        if "--raw" in flags or "--numstat" in flags or any(a.startswith("--output=") for a in flags):
+            return None
+        if "--cached" in flags:
+            return ("git diff --cached" + (" --stat" if "--stat" in flags else ""),
+                    "статистика подготовленных правок" if "--stat" in flags else "подготовленные правки")
+        if "--stat" in flags:
+            return "git diff --stat", "статистика изменений"
+        if "--name-only" in flags:
+            return "git diff --name-only", "проверка списка файлов"
+        if "--no-index" in flags:
+            return "git diff --no-index", "сравнение файла вне индекса"
+        return "git diff", "изменения по строкам"
+    if op == "merge":
+        if "--ff-only" in flags:
+            return "git merge --ff-only", "обновление ветки без коммита слияния"
+        return "git merge --no-commit", "подготовка слияния в отдельной копии"
+    if op == "push" and any(a.startswith(":refs/heads/") for a in args):
+        return "git push", "удаление выбранной ветки на GitHub"
+    if op == "update-ref":
+        if any(a.startswith("refs/tags/") for a in args):
+            return "git update-ref", "создание локального тега"
+        if any(a.startswith("refs/heads/") for a in args):
+            return ("git update-ref -d", "удаление локальной ветки") if "-d" in args else (
+                "git update-ref", "обновление локальной ветки")
+        return None
+    if op == "restore":
+        if "--worktree" in flags:
+            return "git restore --staged --worktree", "восстановление выбранных файлов и индекса"
+        return "git restore --staged", "подготовка выбранных версий" if temporary_index else "обновление индекса"
+    if op == "apply":
+        if "--cached" in flags:
+            return ("git apply --cached --3way", "пробный перенос правок") if "--3way" in flags else None
+        if "--check" in flags:
+            return "git apply --check", "проверка возможности переноса"
+        return ("git apply --reverse", "временное снятие сохранённых правок") if "--reverse" in flags else (
+            "git apply", "перенос правок")
+    if op == "checkout":
+        side = next((arg for arg in flags if arg in {"--ours", "--theirs"}), "")
+        return ("git checkout " + side).strip(), "выбор версии спорного файла"
+    if op == "add" and temporary_index:
+        return "git add", "подготовка файлов во временном индексе"
+    if op == "config" and ("--unset-all" in flags or "--fixed-value" in flags):
+        return "git config", "подготовка изменений настроек Git"
+    if op == "remote":
+        if args[:1] == ["add"]:
+            return "git remote add", "подключение удалённого репозитория"
+        return ("git remote", "список подключённых репозиториев") if not args else None
+    if (op == "ls-remote" and "--get-url" in args) or (op == "init" and "--template=" in args):
+        return None
+    if op == "worktree" and args[:1] == ["add"]:
+        return "git worktree add", "создание отдельной рабочей копии"
+    if op == "rev-list" and "--left-right" in args:
+        return "git rev-list --left-right --count", "число коммитов с каждой стороны"
+    if op == "fetch" and "--no-filter" in args:
+        return "git fetch --no-filter", "загрузка недостающих объектов Git"
+    meanings = {
+        "status": "проверка локальных правок", "log": "история коммитов",
+        "fetch": "получение истории без изменения рабочих файлов", "clone": "скачивание проекта",
+        "add": "подготовка выбранных файлов", "commit": "создание локального коммита",
+        "push": "отправка коммитов на GitHub", "show": "просмотр объекта Git",
+        "ls-remote": "проверка веток или тегов на GitHub", "init": "создание репозитория",
+        "merge-tree": "пробное слияние веток", "fsck": "проверка целостности Git",
+    }
+    return ("git " + op, meanings[op]) if op in meanings else None
+
+
+def displayed_command(argv: list[str]) -> str:
+    """Копия аргументов для терминала. Не подставляем окружение и содержимое stdin."""
+    visible = []
+    for i, arg in enumerate(argv):
+        previous = argv[i - 1] if i else ""
+        if previous in {"-i", "--password", "--token", "-m", "--message", "--header", "-H"}:
+            value = "***"
+        elif re.search(r"(?i)(?:extraheader|authorization|password|passwd|token|secret|credential\.helper|identityfile)\s*[:=]", arg):
+            value = "***"
+        else:
+            value = re.sub(r"(?i)(\w+://)[^/\s]*@", r"\1***@", arg)
+            value = re.sub(r"(?i)(\w+://[^?\s]+)\?.*", r"\1?***", value)
+        visible.append(clean_text(value).replace("\n", r"\n").replace("\t", r"\t"))
+    return subprocess.list2cmdline(visible) if os.name == "nt" else shlex.join(visible)
+
+
+def command_result(argv: list[str], code: int | None, ok: tuple[int, ...], temporary_index: bool) -> None:
+    if DISPLAY_MODE < 3:
+        return
+    if code not in ok:
+        status, style = "✗ Ошибка", "error"
+    elif code:
+        # Например, ssh -T на GitHub возвращает 1 и при успешной аутентификации.
+        status, style = "•", "muted"
+    else:
+        status, style = "✓", "ok"
+    if code and (DISPLAY_MODE == 4 or code not in ok):
+        status += f" код {code}"
+    if DISPLAY_MODE == 4:
+        if code == 1 and code in ok and "-T" in argv and Path(argv[0]).stem.lower() == "ssh":
+            status += " · GitHub не открывает оболочку. Скрипт проверит ответ о входе."
+        say("    " + status + (" Выполнено" if code == 0 else ""), style)
+        return
+    step = short_command(argv, temporary_index)
+    if not step:
+        return
+    if _lesson_counts is not None and code in ok:
+        _lesson_counts[step] += 1
+    else:
+        name, meaning = step
+        say(f"  {status} {name} — {meaning}", "local" if code == 0 else style)
 
 
 def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,),
@@ -396,14 +574,26 @@ def command(args: list[str], path: Path | None = None, ok: tuple[int, ...] = (0,
     }:
         env["GIT_ALLOW_PROTOCOL"] = ""
     argv = (["git", "-C", str(path), "-c", "submodule.recurse=false"] + args) if path is not None else args
+    if DISPLAY_MODE == 4:
+        notes = []
+        if index_file is not None:
+            notes.append("временный индекс")
+        if input_text is not None:
+            notes.append("данные через stdin")
+        if notes:
+            say("  " + " · ".join(notes), "muted")
+        say("  $ " + displayed_command(argv), "local")
     try:
         result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=limit,
                                 input=input_text, stdin=subprocess.DEVNULL if input_text is None else None,
                                 start_new_session=os.name != "nt", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired as exc:
+        command_result(argv, None, ok, index_file is not None)
         raise SyncError(f"Таймаут {limit} с — {args[0]}. Проверьте состояние перед повтором.") from exc
     except OSError as exc:
+        command_result(argv, None, ok, index_file is not None)
         raise SyncError(f"Не удалось запустить {args[0]}: {exc}") from exc
+    command_result(argv, result.returncode, ok, index_file is not None)
     if result.returncode not in ok:
         detail = (result.stderr or result.stdout).strip()
         raise SyncError(clean_text(f"{args[0]}: {detail or 'код ' + str(result.returncode)}")[:3000])
@@ -558,6 +748,7 @@ def project_remotes(path: Path, remotes: list[str]) -> dict[str, str]:
     return result
 
 
+@lesson_summary("Поиск владельцев")
 def local_owners(root: Path, max_depth: int | None) -> tuple[set[str], list[str]]:
     paths, notices, _ = discover(root, max_depth)
     owners: set[str] = set()
@@ -1526,6 +1717,28 @@ def write_config(path: Path, data: dict) -> None:
                 pass
 
 
+def read_display_mode() -> int:
+    data = read_config(CONFIG_DIR / "_display.json")
+    mode = data.get("mode", DEFAULT_DISPLAY_MODE)
+    if type(mode) is not int or mode not in DISPLAY_MODES or set(data) - {"mode"}:
+        raise SyncError("Проверьте _display.json. Допустимы режимы от 1 до 4.")
+    return mode
+
+
+def choose_display_mode() -> None:
+    global DISPLAY_MODE
+    choices = [(str(i), label + ("   ✓" if i == DISPLAY_MODE else "")) for i, label in DISPLAY_MODES.items()]
+    say("  Выбор общий для всех аккаунтов на этом компьютере.", "muted")
+    say("  Режим 4 показывает также фоновые проверки и локальные пути.", "warning")
+    value = menu("ОБУЧАЮЩИЙ РЕЖИМ", choices)
+    if not value:
+        return
+    mode = int(value)
+    write_config(CONFIG_DIR / "_display.json", {"mode": mode})
+    DISPLAY_MODE = mode
+    say(f"  ✓ Режим {mode} — {DISPLAY_MODES[mode]}", "ok")
+
+
 def load_settings() -> Settings:
     return _settings_decode(read_config(SETTINGS_PATH))
 
@@ -1565,7 +1778,7 @@ def configure_ssh(name: str, *, back: str = "Назад") -> SSHConnection | Non
             ("agent", "Проверить текущие настройки OpenSSH и ssh-agent"),
             ("key", "Ключ в другой папке — указать путь"),
             ("host", "Ввести имя Host из ~/.ssh/config"),
-        ], back)
+        ], back, hints={k: "ssh -T" for k in ("auto", "list", "agent", "key", "host")})
         if not action:
             return None
         profile = {}
@@ -1643,7 +1856,7 @@ def choose_owner(root: Path, depth: int | None) -> str:
                     ("ssh", "Настроить SSH, сохранить и проверить"),
                     ("save", "Сохранить логин и проверить с текущими настройками"),
                     ("once", "Проверить один раз"),
-                ])
+                ], hints={"ssh": "ssh -T"})
                 if not action:
                     continue
                 if action == "ssh":
@@ -2297,8 +2510,26 @@ def parse_project_numbers(value: str, total: int) -> list[int]:
     return sorted(selected)
 
 
+FILE_HINTS = {
+    "stat": "git diff --stat", "diff": "git diff", "commit": "git commit",
+    "send": "git commit → git push", "undo": "git restore", "push": "git push",
+    "log": "git log", "work": "git diff",
+}
+SYNC_HINTS = {
+    "behind": "git merge --ff-only", "ahead": "git push", "local-only": "git push",
+    "remote-only": "git update-ref", "diverged-clean": "git merge", "conflict": "git merge",
+}
+MAIN_HINTS = {
+    "batch": "git merge --ff-only", "projects": "git status", "branches": "git for-each-ref",
+    "tags": "git show", "conflicts": "git merge-tree", "missing": "git remote",
+    "clone": "git clone", "origin": "git config", "full": "git fetch → git fsck",
+    "report": "git status", "refresh": "git fetch",
+}
+
+
 def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *, size: int = 9,
-         headings: dict[str, str] | None = None, counters: dict[str, tuple[str, str]] | None = None) -> str:
+         headings: dict[str, str] | None = None, counters: dict[str, tuple[str, str]] | None = None,
+         hints: dict[str, str] | None = None) -> str:
     """Нумерация и выбор стрелками относятся к текущей странице."""
     if not choices:
         say("  Сейчас здесь нет доступных действий.", "muted")
@@ -2310,6 +2541,11 @@ def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *
         section(title)
         terminal = shutil.get_terminal_size()
         width = min(54, terminal.columns - 2)
+        active_hints = hints if hints and DISPLAY_MODE >= 2 else {}
+        if active_hints and counters:
+            longest = max((len(active_hints.get(key, "")) for key, _ in page), default=0)
+            width = min(width, terminal.columns - longest - 5)
+        hint_column = width + 2 if counters else min(48, max((len(label) + 8 for _, label in page), default=0))
         # В окне на 24 строки оставляем промежутки между группами, без лишних полей.
         spare = terminal.lines - len(page) - len(headings or {}) - 3
         for i, (key, label) in enumerate(page, 1):
@@ -2318,11 +2554,21 @@ def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *
                     say()
                 say("  " + headings[key], "question")
             prefix = f" {i:>2}.  {label}"
+            line = clean_text(prefix)
+            length = len(prefix)
             if counters and key in counters:
                 number, style = counters[key]
-                say(number, style, prefix=prefix.ljust(max(len(prefix) + 1, width - len(number))))
-            else:
-                say(prefix)
+                length = max(length + 1, width - len(number))
+                line = line.ljust(length) + colored(number, style)
+                length += len(number)
+            hint = active_hints.get(key)
+            if hint:
+                padding = max(2, hint_column - length)
+                if length + padding + len(hint) + 2 >= terminal.columns:
+                    padding = 1
+                gap = " " * padding if length + padding + len(hint) + 2 < terminal.columns else "\n      "
+                line += gap + colored(f"({hint})", "muted")
+            print(line, flush=True)
         if len(choices) > size:
             say(f"  {offset + 1 if items else 0}–{offset + len(page)} из {len(items)}    "
                 "> далее   < назад   /текст поиск   / сброс", "muted")
@@ -2352,6 +2598,7 @@ def pick(title: str, pairs: list):
     return pairs[int(key)][0] if key else None
 
 
+@lesson_summary("")  # Повторная проверка перед изменением видна в полном режиме.
 def assert_ready(row: Repo, branch: Branch | None = None, *, incoming: bool = False,
                  local_files: bool = False) -> None:
     path = Path(row.path)
@@ -2612,8 +2859,9 @@ def commit_files(row: Repo, b: Branch, selected: list[FileEdit], message: str) -
     path = Path(row.path)
     if not message.strip() or not message.isprintable():
         raise SyncError("Нужен непустой комментарий в одну строку.")
-    assert_ready(row, b, local_files=True)
-    selected_paths(path, selected, file_edits(path))
+    with lesson_summary(""):
+        assert_ready(row, b, local_files=True)
+        selected_paths(path, selected, file_edits(path))
     staged = git(path, "write-tree")
     with tempfile.TemporaryDirectory(prefix="github-sync-commit-") as tmp:
         base = Path(tmp).resolve()
@@ -2631,11 +2879,12 @@ def commit_files(row: Repo, b: Branch, selected: list[FileEdit], message: str) -
         say(f"  Комментарий — {message}", "title")
         if not confirm(f"Создать локальный коммит из выбранных файлов ({len(selected)})?"):
             return ""
-        assert_ready(row, b, local_files=True)
-        selected_paths(path, selected, file_edits(path))
-        if (git(path, "write-tree") != staged
-                or selection_tree(path, b, selected, base / "verify", staged) != tree):
-            raise SyncError("Файлы или индекс изменились после просмотра. Коммит отменён.")
+        with lesson_summary(""):  # Второй индекс нужен только для проверки уже показанного плана.
+            assert_ready(row, b, local_files=True)
+            selected_paths(path, selected, file_edits(path))
+            if (git(path, "write-tree") != staged
+                    or selection_tree(path, b, selected, base / "verify", staged) != tree):
+                raise SyncError("Файлы или индекс изменились после просмотра. Коммит отменён.")
         backup_branch(row, b)
         command(["commit", "-m", message], path, index_file=index)
         sha = git(path, "rev-parse", "HEAD")
@@ -2760,7 +3009,8 @@ def merge_candidate(row: Repo, branch: Branch, *, source_label: str = "") -> tup
         other = command(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], candidate, (0, 1)).stdout.strip()
         if other == branch.remote and git(candidate, "rev-parse", "HEAD") == branch.local and not current_branch(candidate):
             choice = menu(f"Есть отложенное слияние в {candidate}",
-                          [("continue", "Продолжить с сохранёнными правками"), ("new", "Начать в новой копии")])
+                          [("continue", "Продолжить с сохранёнными правками"), ("new", "Начать в новой копии")],
+                          hints={"new": "git worktree add"})
             if not choice:
                 return "", candidate
             if choice == "continue":
@@ -3006,7 +3256,10 @@ def resolve_files(workspace: Path) -> bool:
                 ("target", "Взять версию целевой ветки (ours)" if 2 in stages else "Принять удаление в целевой ветке"),
                 ("source", "Взять версию источника (theirs)" if 3 in stages else "Принять удаление во входящей ветке"),
             ]
-        action = menu(name, choices, back="К списку конфликтов")
+        action = menu(name, choices, back="К списку конфликтов",
+                      hints={"diff": "git diff", "manual": "git add",
+                             "target": "git checkout --ours" if 2 in stages else "git add -A",
+                             "source": "git checkout --theirs" if 3 in stages else "git add -A"})
         if not action:
             continue
         pathspec = ":(literal)" + name
@@ -3712,6 +3965,7 @@ class Session:
     def authenticated(self) -> bool:
         return SSH_ACTIVE is not None and SSH_ACTIVE.owner == OWNER
 
+    @lesson_summary("Проверка проекта")
     def inspect(self, path: Path) -> Repo:
         row = inspect_repo(path, self.catalog if self.authenticated else None, len(self.cleanup), self.cleanup, self.settings,
                            git_only=self.git_only)
@@ -3722,6 +3976,7 @@ class Session:
             self.suppressed.add(row.identity)
         return row
 
+    @lesson_summary("Проверка проектов")
     def scan(self) -> None:
         archived: set[str] = set()
         paths, self.notices, plain = discover(self.root, self.depth, archived)
@@ -3744,7 +3999,7 @@ class Session:
         if self.mode == "public":
             say("  Git по SSH. Открытый каталог GitHub читается без авторизации.", "muted")
         self.rows = []
-        interactive = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+        interactive = DISPLAY_MODE != 4 and sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
         width = max(1, min(shutil.get_terminal_size().columns - 1, 80))
         try:
             for i, path in enumerate(paths, 1):
@@ -3775,6 +4030,7 @@ class Session:
                 self.catalog[identity] = {"full_name": identity, "git_only": True}
                 self.missing[identity] = heads
 
+    @lesson_summary("Рабочие файлы")
     def refresh_working_files(self) -> None:
         """Обновляем локальные файлы; сетевой снимок коммитов не пересчитывается."""
         file_errors = ("Не удалось проверить рабочие файлы.", "Не удалось обновить рабочие файлы.")
@@ -3934,7 +4190,8 @@ class Session:
                 ("keep", "Обновить и перенести мои правки"),
                 ("diff", "Сравнить локальные и входящие правки"),
                 ("github", "Принять GitHub вместо всех локальных правок"),
-                ("skip", "Пропустить проект")], "Пропустить проект")
+                ("skip", "Пропустить проект")], "Пропустить проект",
+                hints={"keep": "git merge --ff-only", "diff": "git diff", "github": "git merge --ff-only"})
             if action != "diff":
                 return action
             self.compare_edits(row, b)
@@ -3953,7 +4210,8 @@ class Session:
         for name in row.trial.conflicts:
             while True:
                 action = menu(name, [("diff", "Сравнить изменения"), ("local", "Взять мой файл целиком"),
-                                     ("github", "Взять файл с GitHub целиком")], "Отложить весь проект")
+                                     ("github", "Взять файл с GitHub целиком")], "Отложить весь проект",
+                              hints={"diff": "git diff"})
                 if not action:
                     return
                 if action == "diff":
@@ -3995,7 +4253,8 @@ class Session:
         say("  Только получение коммитов. Без публикации, слияний разошедшихся веток и удаления веток.")
         while True:
             action = menu("Обновление", [("all", "Выбрать все из плана"), ("some", "Указать номера или диапазоны проектов"),
-                                          ("view", "Посмотреть изменения одного проекта")])
+                                          ("view", "Посмотреть изменения одного проекта")],
+                          hints={"all": "git merge --ff-only", "some": "git merge --ff-only", "view": "git log → git diff"})
             if not action:
                 return
             if action == "view":
@@ -4076,7 +4335,8 @@ class Session:
             say(f"  {number}. {identity} → {destination}")
         while True:
             action = menu("Скачивание", [("all", "Скачать все из плана"),
-                                         ("some", "Указать номера или диапазоны проектов")])
+                                         ("some", "Указать номера или диапазоны проектов")],
+                          hints={"all": "git clone", "some": "git clone"})
             if not action:
                 return
             if action == "all":
@@ -4123,7 +4383,7 @@ class Session:
             settings.excluded.add(key)
             self.save(settings)
 
-    def preferences(self) -> None:
+    def preferences(self) -> bool | None:
         settings = deepcopy(self.settings)
         entries = [(("external", k, ""), f"Внешняя копия   {k} → {p}") for k, p in settings.external.items()]
         entries += [(("readonly", k, ""), f"Только проверка   {k}") for k in sorted(settings.readonly)]
@@ -4131,10 +4391,14 @@ class Session:
         entries += [(("ignored", k, b), f"Скрыта ветка GitHub   {k} / {b}") for k in settings.ignored for b in settings.ignored[k]]
         entries += [(("known", k, ""), f"Запомненный адрес SSH   {k}") for k in sorted(settings.known)]
         say(f"  {SETTINGS_PATH}", "muted")
-        item = pick("Какую настройку отменить?", entries)
+        entries.insert(0, (("display", "", ""), f"Обучающий режим — {DISPLAY_MODE}. {DISPLAY_MODES[DISPLAY_MODE]}"))
+        item = pick("Настройки и исключения", entries)
         if not item:
             return
         group, key, branch = item
+        if group == "display":
+            choose_display_mode()
+            return True  # Перерисовываем меню без повторного обхода всех проектов.
         if not confirm(f"Убрать настройку «{dict(entries)[item]}»? Файлы и ветки останутся на месте."):
             return
         if group == "ignored":
@@ -4210,7 +4474,8 @@ class Session:
         else:
             choices = [("init", "Начать локальный Git-проект в этой папке")]
         choices.append(("exclude", "Исключить из проверок до отмены в настройках"))
-        action = menu(key, choices, "Пропустить сейчас")
+        action = menu(key, choices, "Пропустить сейчас",
+                      hints={"clone": "git clone", "attach": "git remote add", "init": "git init"})
         if action == "exclude":
             self.exclude(key)
         elif action == "external":
@@ -4263,7 +4528,8 @@ class Session:
                 choices.append(("full", "Преобразовать частичную копию в полную с резервом"))
             if len(choices) == 2:
                 choices.append(("both", "Выполнить оба действия с резервом"))
-            mode = menu(f"ОБСЛУЖИВАНИЕ   /   {only.identity if only else OWNER}", choices)
+            mode = menu(f"ОБСЛУЖИВАНИЕ   /   {only.identity if only else OWNER}", choices,
+                        hints={"origin": "git config", "full": "git fetch → git fsck", "both": "git config → git fsck"})
             if not mode:
                 return
         items = self.maintenance_candidates(only, mode=mode)
@@ -4457,7 +4723,9 @@ class Session:
             if row.unlinked:
                 say("  Добавить связь с GitHub можно в главном меню, пункт 6.", "muted")
             choices.append(("exclude", "Исключить из проверок"))
-            action = menu(row.identity or Path(row.path).name, choices, size=11)
+            action = menu(row.identity or Path(row.path).name, choices, size=11,
+                          hints={"files": "git diff", "sync": SYNC_HINTS.get(b.state, "") if b else "",
+                                 "view": "git log", "branches": "git for-each-ref", "tags": "git show"})
             if action == "files":
                 if not self.local_changes(row):
                     return
@@ -4525,7 +4793,9 @@ class Session:
             if default and b.remote and b.remote_name not in {default, row.current} and b.name != row.current:
                 choices.append(("remote", "Проверить возможность удаления ветки на GitHub"))
         while True:
-            action = menu(branch_label(row, b), choices, "Оставить как есть")
+            action = menu(branch_label(row, b), choices, "Оставить как есть",
+                          hints={"sync": SYNC_HINTS.get(b.state, ""), "view": "git log", "merge": "git merge",
+                                 "local": "git update-ref -d", "remote": "git push"})
             if action != "view":
                 break
             self.view(row, b)
@@ -4620,7 +4890,7 @@ class Session:
                 choices.append(("push", "Отправить уже готовые коммиты без новых правок"))
         choices.append(("details", "Другие действия с проектом"))
         while True:
-            action = menu(row.identity or path.name, choices)
+            action = menu(row.identity or path.name, choices, hints=FILE_HINTS)
             if action in {"stat", "diff"}:
                 self.file_diff(row, action)
                 continue
@@ -4703,7 +4973,7 @@ class Session:
         if row.dirty and b.local and b.name == row.current:
             choices.append(("work", "Локальные правки — файлы и различия"))
         while True:
-            action = menu("Просмотр без изменений", choices)
+            action = menu("Просмотр без изменений", choices, hints=FILE_HINTS)
             if not action:
                 return
             if action == "log":
@@ -4830,7 +5100,7 @@ class Session:
             else:
                 counters[key] = (f"({count})", "error" if key == "conflicts" and actual_conflict else "warning")
         return menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=len(choices),
-                    headings=headings, counters=counters)
+                    headings=headings, counters=counters, hints=MAIN_HINTS)
 
     def run(self, *, report_shown: bool = False) -> None:
         if not report_shown and self.catalog is not None:
@@ -4872,7 +5142,7 @@ class Session:
                                 if entry[:2] in CONFLICT_CODES:
                                     say(file_status(entry), "error")
                 elif choice == "settings":
-                    self.preferences()
+                    report_shown = bool(self.preferences())
                 elif choice == "refresh":
                     self.settings = load_settings()
                     show_scan_header(datetime.now().astimezone())
@@ -4895,7 +5165,7 @@ class Session:
 
 
 def main() -> int:
-    global TIMEOUT, NO_COLOR, PROJECTS_ROOT
+    global TIMEOUT, NO_COLOR, PROJECTS_ROOT, DISPLAY_MODE
     parser = argparse.ArgumentParser(
         description="В терминале без команды — выбор аккаунта GitHub, полный отчёт и меню.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -4933,6 +5203,11 @@ def main() -> int:
         parser.error("sync требует интерактивный терминал для выбора и подтверждения действий")
     interactive = args.command == "sync" or (
         args.command is None and sys.stdin.isatty() and sys.stdout.isatty())
+    try:
+        DISPLAY_MODE = read_display_mode()
+    except SyncError as exc:
+        DISPLAY_MODE = DEFAULT_DISPLAY_MODE
+        say(f"  ! {exc} Используется режим {DISPLAY_MODE} до следующего выбора.", "warning")
     if not shutil.which("git"):
         parser.error("Нужен Git 2.38+")
     version = re.search(r"(\d+)\.(\d+)", command(["git", "--version"]).stdout)

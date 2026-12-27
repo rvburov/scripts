@@ -1579,6 +1579,157 @@ else:
         self.assertEqual(set(sync.reserves(self.path, "tags").values()), {local, remote})
         self.assertEqual(sync.git(self.remote, "rev-parse", "release/v1"), remote)
 
+    def add_linked(self, name="topic"):
+        folder = self.home / name
+        sync.git(self.path, "worktree", "add", "-b", name, str(folder))
+        return folder
+
+    def test_worktree_only_selected_main_with_shared_linked_copy(self):
+        other = self.add_linked("other")
+        main = self.session.inspect(self.path)
+        linked = self.session.inspect(other)
+        self.session.rows = [main, linked]
+        self.assertTrue(self.session.can_receive_refs(main, tracking=True))
+        self.assertFalse(self.session.can_receive_refs(main))
+        self.assertEqual(len(self.session.registered_worktrees()), 1)
+        self.session.main_menu = mock.Mock(return_value="")
+        self.session.run(report_shown=True)
+
+    def test_worktree_search_preserves_ambiguous_or_returning_folder(self):
+        folder = self.add_linked()
+        new = self.home / "moved"
+        folder.rename(new)
+        shutil.copytree(new, self.home / "copy")
+        row = self.session.inspect(self.path)
+        item, = sync.worktree_links(self.path)
+        matches, _ = sync.find_markers(item, self.session.root)
+        self.assertEqual(len(matches), 2)
+        expected = sync.completed_worktree(row, item)
+        with self.assertRaises(sync.SyncError):
+            sync.archive_worktree(row, self.session.root, item, expected)
+        self.assertTrue(item.admin.exists())
+        self.assertEqual(sync.worktrees(self.path)["refs/heads/topic"], str(folder))
+        new.rename(folder)
+        with self.assertRaises(sync.SyncError):
+            sync.archive_worktree(row, self.session.root, item, expected)
+        self.assertEqual(sync.current_branch(folder), "topic")
+
+    def test_worktree_race_while_backing_up_and_failed_postcheck(self):
+        folder = self.add_linked()
+        moved = self.home / "moved"
+        folder.rename(moved)
+        row = self.session.inspect(self.path)
+        item, = sync.worktree_links(self.path)
+        snapshot = sync.backup_for_conversion
+        def changing(*args):
+            snapshot(*args)
+            if args[0] == moved:
+                (moved / "new").write_bytes(b"local")
+        with mock.patch.object(sync, "backup_for_conversion", side_effect=changing):
+            with self.assertRaises(sync.SyncError):
+                sync.repair_link(row, self.session.root, item, moved / ".git")
+        self.assertEqual((moved / "new").read_bytes(), b"local")
+        self.assertEqual(sync.worktree_links(self.path), [item])
+        original = sync.current_branch
+        with mock.patch.object(sync, "current_branch", side_effect=lambda p: "changed" if p == moved else original(p)):
+            with self.assertRaises(sync.SyncError):
+                sync.repair_link(row, self.session.root, item, moved / ".git")
+        self.assertEqual(sync.worktree_links(self.path), [item])
+
+    def test_worktree_missing_staged_edits_protect_registration(self):
+        folder = self.add_linked()
+        (folder / self.filename).write_bytes(b"staged")
+        sync.git(folder, "add", "--", self.filename)
+        shutil.rmtree(folder)
+        row = self.session.inspect(self.path)
+        item, = sync.worktree_links(self.path)
+        with self.assertRaises(sync.SyncError):
+            sync.completed_worktree(row, item)
+        self.assertTrue((item.admin / "index").is_file())
+
+    def test_worktree_repair_external_after_main_moves(self):
+        folder = self.add_linked()
+        (folder / "new").write_bytes(b"local")
+        self.add_linked("other")
+        dest = self.path.parent / "new" / self.path.name
+        dest.parent.mkdir()
+        self.path.rename(dest)
+        self.path = dest
+        self.steps()
+        self.assertEqual(self.session.menu_counts([])["worktrees"], 2)
+        self.steps("3", "7", "1", "2", "да")
+        self.assertEqual(sync.current_branch(folder), "topic")
+        self.assertEqual((folder / "new").read_bytes(), b"local")
+        self.assertEqual(self.session.menu_counts([])["worktrees"], 1)
+        self.assertEqual(len(list(self.home.glob("GitHubSync-Backups/mine/*/working-copy/topic/new"))), 1)
+
+    def test_worktree_find_moved_folder_and_block_cleanup(self):
+        folder = self.add_linked()
+        new = self.home / "moved"
+        folder.rename(new)
+        (new / self.filename).write_bytes(b"local")
+        self.steps("3", "7", "3", "1")
+        self.assertEqual(self.session.menu_counts([])["worktrees"], 1)
+        self.assertFalse(sync.reserves(self.path, "heads"))
+        self.steps("3", "7", "2", "1", "", "да")
+        self.assertEqual(self.session.menu_counts([])["worktrees"], 0)
+        self.assertEqual(sync.current_branch(new), "topic")
+        self.assertEqual((new / self.filename).read_bytes(), b"local")
+        self.assertEqual(sync.worktrees(self.path)["refs/heads/topic"], str(new))
+
+    def test_worktree_clean_missing_only_preserves_refs_and_other_registrations(self):
+        for name in ("first", "other"):
+            shutil.rmtree(self.add_linked(name))
+        refs = sync.refs(self.path, "refs/heads")
+        self.steps("3", "7", "3", "1", "да")
+        self.assertEqual(sync.refs(self.path, "refs/heads"), refs)
+        self.assertEqual(list(sync.reserves(self.path, "heads").values()), [refs["first"]])
+        self.assertEqual([i.branch for i in sync.worktree_links(self.path)], ["other"])
+        self.assertTrue(list(self.home.glob("GitHubSync-Backups/mine/*/registration/index")))
+        self.assertTrue(list(self.home.glob("GitHubSync-Backups/mine/*/git-data/worktrees/first/index")))
+
+    def test_worktree_occupied_missing_or_unmerged_cannot_be_archived(self):
+        folder = self.add_linked()
+        sync.git(folder, "commit", "--allow-empty", "-m", "unique")
+        row = self.session.inspect(self.path)
+        item, = sync.worktree_links(self.path)
+        with self.assertRaises(sync.SyncError):
+            sync.completed_worktree(row, item)
+        shutil.rmtree(folder)
+        with self.assertRaises(sync.SyncError):
+            sync.completed_worktree(row, item)
+        missing, = sync.worktree_links(self.path)
+        with self.assertRaises(sync.SyncError):
+            sync.completed_worktree(row, missing)
+        (missing.admin / "locked").touch()
+        with self.assertRaises(sync.SyncError):
+            sync.checked_worktree(row, missing)
+        self.assertEqual(self.session.settings, sync.Settings())
+
+    def test_worktree_archive_clean_preserves_data_and_registration(self):
+        folder = self.add_linked()
+        self.steps("3", "7", "4", "1", "да")
+        self.assertFalse(folder.exists())
+        item, = sync.worktree_links(self.path)
+        self.assertEqual(item.state, "archived")
+        self.assertEqual((item.folder / self.filename).read_bytes(), b"2\n")
+        self.assertEqual(sync.current_branch(item.folder), "topic")
+        self.assertEqual(self.session.menu_counts([])["worktrees"], 0)
+
+    def test_worktree_do_not_archive_edits_or_ignore_orphaned_contents(self):
+        folder = self.add_linked()
+        row = self.session.inspect(self.path)
+        item, = sync.worktree_links(self.path)
+        (folder / self.filename).write_bytes(b"local\n")
+        with self.assertRaises(sync.SyncError):
+            sync.completed_worktree(row, item)
+        (folder / ".git").unlink()
+        item, = sync.worktree_links(self.path)
+        self.assertEqual(item.state, "blocked")
+        with self.assertRaises(sync.SyncError):
+            sync.checked_worktree(row, item)
+        self.assertEqual((folder / self.filename).read_bytes(), b"local\n")
+
     def test_repair_relocated_worktree_keeps_uncommitted_edit(self):
         folder = Path(".agents/worktrees/topic")
         (self.path / ".git/info").mkdir(exist_ok=True)
@@ -1589,9 +1740,9 @@ else:
         dest.parent.mkdir()
         self.path.rename(dest)
         self.path = dest
-        self.assertEqual(len(sync.moved_worktrees(dest)), 1)
-        self.steps("3", "7", "1", "да")
-        self.assertEqual(sync.moved_worktrees(dest), [])
+        self.assertEqual(sync.worktree_links(dest)[0].state, "repair")
+        self.steps("3", "7", "1", "1", "да")
+        self.assertEqual(sync.worktree_links(dest)[0].state, "ok")
         self.assertEqual(sync.current_branch(dest / folder), "topic")
         self.assertEqual((dest / folder / self.filename).read_bytes(), b"uncommitted\n")
 
@@ -1810,7 +1961,7 @@ class SyncMenuTests(unittest.TestCase):
         self.session.plain = [".vscode"]
         self.assertFalse(self.session.eligible())
         self.assertEqual(self.counts(), {"batch": 4, "projects": 2, "branches": 7, "tags": 3,
-                                         "conflicts": 0, "missing": 0, "clone": 0, "origin": 1, "full": 3})
+                                         "conflicts": 0, "missing": 0, "clone": 0, "origin": 1, "full": 3, "worktrees": 0})
 
     def test_conflicts_and_duplicate_copies_count_once_and_changes_refresh(self):
         row = self.project("one", "conflict", extra=["diverged-clean", "conflict"], tags=4)

@@ -195,7 +195,10 @@ SSH-псевдонимы проверяются через ssh -G без под�
      3 → 4 переносит в резерв свободные ветки, уже слитые с основной локально
      и на GitHub. 3 → 5 оставляет ветки локальными. 3 → 6 возвращает ветку
      из резерва. 3 → 7 проверяет и исправляет пути перемещённых рабочих
-     папок при совпадении обеих ссылок Git. 3 → 8 показывает все ветки.
+     папок. Под пунктом 3 счётчик «3 → 7» показывает число проблемных папок.
+     В 3 → 7 выберите 1 для исправления пути, 2 для поиска перемещённой
+     папки, 3 для переноса отсутствующей регистрации в резерв, 4 для архива
+     чистой рабочей папки, 5 для списка. 3 → 8 показывает все ветки.
      Если git status показывает старые данные, выберите «Обновить сведения
      Git о текущих ветках». Обновляются только существующие указатели
      refs/remotes для проверенных веток без перемотки назад.
@@ -329,6 +332,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -547,8 +551,8 @@ def short_command(argv: list[str], temporary_index: bool) -> tuple[str, str] | N
         return ("git remote", "список подключённых репозиториев") if not args else None
     if (op == "ls-remote" and "--get-url" in args) or (op == "init" and "--template=" in args):
         return None
-    if op == "worktree" and args[:1] == ["repair"]:
-        return "git worktree repair", "восстановление связей перемещённых рабочих папок"
+    if op == "worktree" and args[:1] == ["move"]:
+        return "git worktree move", "перемещение зарегистрированной рабочей папки"
     if op == "worktree" and args[:1] == ["add"]:
         return "git worktree add", "создание отдельной рабочей копии"
     if op == "rev-list" and "--left-right" in args:
@@ -2863,6 +2867,10 @@ def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *
                 gap = " " * padding if length + padding + len(hint) + 2 < terminal.columns else "\n      "
                 line += gap + colored(f"({hint})", "muted")
             print(line, flush=True)
+            if key == "branches" and counters and "worktrees" in counters:
+                number, style = counters["worktrees"]
+                detail = "      3 → 7   Рабочие папки с ошибками"
+                print(detail.ljust(max(len(detail) + 1, width - len(number))) + colored(number, style), flush=True)
         if len(choices) > size:
             say(f"  {offset + 1 if items else 0}–{offset + len(page)} из {len(items)}    "
                 "> далее   < назад   /текст поиск   / сброс", "muted")
@@ -4276,7 +4284,7 @@ def branch_label(row: Repo, b: Branch) -> str:
 RESERVE = "refs/github-sync-archive"
 
 
-def metadata_backup(row: Repo, root: Path, extra: list[Path] | None = None) -> Path:
+def metadata_backup(row: Repo, root: Path) -> Path:
     """Независимая проверенная копия базы, включая журналы старых веток."""
     path = Path(row.path)
     data = path / ".git"
@@ -4286,14 +4294,6 @@ def metadata_backup(row: Repo, root: Path, extra: list[Path] | None = None) -> P
             or Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != data):
         raise SyncError("Нужна основная рабочая папка с собственной базой Git.")
     backup_for_conversion(data, destination, project_snapshot(data))
-    for marker in extra or []:
-        target = destination.parent / marker.relative_to(path)
-        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        content = marker.read_bytes()
-        with target.open("xb") as handle:
-            handle.write(content)
-        if target.read_bytes() != content:
-            raise SyncError("Не удалось проверить копию ссылки worktree.")
     return destination
 
 
@@ -4312,61 +4312,338 @@ def writable_metadata(row: Repo) -> Path:
     return path
 
 
-def moved_worktrees(path: Path) -> list[tuple[Path, Path, bytes, bytes]]:
-    """Обе ссылки должны доказывать одинаковый перенос корня, где бы ни лежала вложенная папка."""
+@dataclass(frozen=True)
+class WorktreeLink:
+    admin: Path
+    marker: Path
+    state: str
+    branch: str = ""
+    target: Path | None = None
+    note: str = ""
+    forward: bytes = b""
+    reverse: bytes = b""
+
+    @property
+    def folder(self) -> Path:
+        return (self.target or self.marker).parent
+
+    @property
+    def issue(self) -> bool:
+        return self.state not in {"ok", "archived"}
+
+
+def link_bytes(path: Path) -> bytes:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_size > 16384 or path.resolve() != path
+            or in_archive(path)):
+        raise SyncError("Служебная ссылка недоступна или перенаправлена.")
+    return path.read_bytes()
+
+
+def link_path(data: bytes, parent: Path, prefix: bytes = b"") -> Path:
+    if not data.startswith(prefix):
+        raise SyncError("Неизвестный формат ссылки Git.")
+    name = os.fsdecode(data[len(prefix):].rstrip(b"\r\n"))
+    if not name or not name.isprintable():
+        raise SyncError("Не удалось прочитать путь Git.")
+    target = Path(os.path.abspath(parent / name))
+    if in_archive(target) or target.resolve() != target:
+        raise SyncError("Путь проходит через архив или символическую ссылку.")
+    return target
+
+
+def absent(path: Path) -> bool:
+    # Ошибку доступа нельзя принимать за отсутствие каталога.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
+def inspect_worktree(path: Path, admin: Path) -> WorktreeLink:
+    marker = admin / "gitdir"
+    branch = ""
+    try:
+        if (admin.resolve() != admin or not admin.is_dir()
+                or link_path(link_bytes(admin / "commondir"), admin) != path / ".git"):
+            raise SyncError("Общая база Git не подтверждена.")
+        raw_head = os.fsdecode(link_bytes(admin / "HEAD").strip())
+        if raw_head.startswith("ref: refs/heads/"):
+            branch = raw_head[len("ref: refs/heads/"):]
+        forward = link_bytes(admin / "gitdir")
+        marker = link_path(forward, admin)
+        if marker.name != ".git":
+            raise SyncError("Путь не указывает на .git.")
+        if not absent(marker):
+            raw = link_bytes(marker)
+            back = link_path(raw, marker.parent, b"gitdir: ")
+            if back == admin:
+                state = "archived" if marker.is_relative_to(Path.home() / "GitHubSync-Backups") else "ok"
+                return WorktreeLink(admin, marker, state, branch, marker, forward=forward, reverse=raw)
+            if (len(back.parts) < 5 or back.parts[-4:] != admin.parts[-4:] or not absent(back.parents[1])
+                    or not Path(os.fsdecode(raw[8:].strip())).is_absolute()):
+                raise SyncError("Обратная ссылка ведёт в другую базу или не подтверждена.")
+            return WorktreeLink(admin, marker, "repair", branch, marker, "старый адрес базы Git", forward, raw)
+        if not absent(marker.parent):
+            raise SyncError("Папка существует, но в ней нет ссылки .git.")
+        # Перенесён весь проект вместе с вложенными рабочими папками.
+        for old in marker.parents[1:]:
+            if old.name != path.name or not absent(old / ".git"):
+                continue
+            rel = marker.relative_to(old)
+            new = path / rel
+            if rel.parts[0] == ".git" or in_archive(new) or new.resolve() != new or absent(new):
+                continue
+            raw = link_bytes(new)
+            if link_path(raw, new.parent, b"gitdir: ") == old / ".git/worktrees" / admin.name:
+                return WorktreeLink(admin, marker, "repair", branch, new, "перемещён проект", forward, raw)
+            raise SyncError("Новая папка связана с другой базой.")
+        return WorktreeLink(admin, marker, "missing", branch, note="папка не найдена", forward=forward)
+    except (SyncError, OSError, RuntimeError, ValueError) as exc:
+        return WorktreeLink(admin, marker, "blocked", branch, note=str(exc))
+
+
+def worktree_links(path: Path) -> list[WorktreeLink]:
     storage = path / ".git/worktrees"
-    if not storage.exists():
-        return []
-    if storage.is_symlink() or storage.resolve() != storage:
-        raise SyncError("Неожиданный путь к данным рабочих папок.")
-    moves = []
-    for admin in sorted(storage.iterdir()):
-        link = admin / "gitdir"
-        if (admin.is_symlink() or link.is_symlink() or not link.is_file()
-                or (admin / "locked").exists()):
-            raise SyncError("Рабочая папка заблокирована или её ссылка недоступна.")
-        old = link.read_bytes()
-        marker = Path(os.fsdecode(old.rstrip(b"\r\n")))
-        if not marker.is_absolute() or marker.name != ".git" or ".." in marker.parts or in_archive(marker):
-            raise SyncError("Не удалось проверить абсолютный путь worktree.")
-        if marker.exists() or marker.is_symlink():
-            if marker.is_symlink() or not marker.is_file() or marker.resolve() != marker:
-                raise SyncError("Не удалось проверить живую рабочую папку.")
-            if marker.read_bytes().rstrip(b"\r\n") != b"gitdir: " + os.fsencode(admin):
-                raise SyncError("Обратная ссылка worktree не совпадает.")
+    try:
+        if in_archive(path) or not (path / ".git").is_dir() or absent(storage):
+            return []
+        if storage.resolve() != storage:
+            raise SyncError("Неожиданный путь к данным рабочих папок.")
+        return [inspect_worktree(path, admin) for admin in sorted(storage.iterdir())]
+    except (SyncError, OSError, RuntimeError) as exc:
+        return [WorktreeLink(storage, storage, "blocked", note=str(exc))]
+
+
+def find_markers(item: WorktreeLink, root: Path, extra: Path | None = None) -> tuple[list[Path], int]:
+    """Ищем именно указатель в известную базу, не открываем содержимое проектов."""
+    home = Path.home()
+    if extra:
+        roots = [extra]
+    else:
+        roots = [root, item.marker.parent.parent, home / ".codex/worktrees"]
+        roots.extend(p for p in home.iterdir() if not p.name.startswith(".")
+                     and p.name not in {"Library", "AppData", "Applications", "Pictures", "Movies", "Music", "Videos"})
+    bases = set(roots)
+    seen, matches = set(), set()
+    skipped = 0
+    deadline = time.monotonic() + 25
+    while roots:
+        folder = roots.pop()
+        if folder in seen or in_archive(folder, root) or folder.is_relative_to(home / "GitHubSync-Backups"):
             continue
-        found = []
-        for previous in marker.parents[1:]:
-            if previous == previous.parent or previous.name != path.name:
+        if time.monotonic() > deadline or len(seen) > 150000:
+            raise SyncError("Достигнут предел поиска. Укажите папку для отдельной проверки.")
+        try:
+            if not folder.is_dir() or folder.is_symlink() or (folder in (home, Path(folder.anchor)) and not extra):
                 continue
-            relative = marker.relative_to(previous)
-            new = path / relative
-            if (relative.parts[0] == ".git" or in_archive(new) or new.resolve() != new
-                    or not new.is_file() or new.is_symlink() or (previous / ".git").exists()):
+            if folder in bases and folder.resolve() != folder:
                 continue
-            raw = new.read_bytes()
-            if raw.rstrip(b"\r\n") == b"gitdir: " + os.fsencode(previous / ".git/worktrees" / admin.name):
-                found.append((link, new, old, raw))
-        if len(found) != 1:
-            raise SyncError(f"{admin.name} — старый путь отсутствует, однозначной новой папки нет. Запись пропущена.")
-        moves.extend(found)
-    return moves
+            seen.add(folder)
+            with os.scandir(folder) as files:
+                for entry in files:
+                    if entry.name == ".git" and entry.is_file(follow_symlinks=False):
+                        p = Path(entry.path)
+                        try:
+                            back = link_path(link_bytes(p), folder, b"gitdir: ")
+                        except (OSError, SyncError, ValueError, RuntimeError):
+                            skipped += 1
+                            continue
+                        if back == item.admin:
+                            matches.add(p)
+                        elif back.parts[-4:] == item.admin.parts[-4:] and absent(back):
+                            # Потенциальная копия с двумя устаревшими ссылками. Не удаляем регистрацию.
+                            skipped += 1
+                    elif (entry.name not in {".git", "node_modules", ".venv", "__pycache__", ".cache",
+                                            ".Trash", "vendor", ".npm", ".gradle", ".cargo"}
+                          and entry.is_dir(follow_symlinks=False)):
+                        roots.append(Path(entry.path))
+        except (OSError, SyncError, ValueError, RuntimeError):
+            skipped += 1
+    return sorted(matches), skipped
 
 
-def repair_moved(row: Repo, root: Path, moves: list) -> None:
+def checked_worktree(row: Repo, item: WorktreeLink) -> Path:
     path = writable_metadata(row)
-    if not moves or moved_worktrees(path) != moves:
-        raise SyncError("Регистрация рабочих папок изменилась.")
-    metadata_backup(row, root, [item[1] for item in moves])
-    if moved_worktrees(writable_metadata(row)) != moves:
-        raise SyncError("Перед восстановлением изменились пути рабочих папок.")
-    git(path, "worktree", "repair", *[str(item[1].parent) for item in moves])
-    for link, marker, _, _ in moves:
-        if (Path(os.fsdecode(link.read_bytes().rstrip(b"\r\n"))) != marker
-                or marker.read_bytes().rstrip(b"\r\n") != b"gitdir: " + os.fsencode(link.parent)
-                or Path(git(marker.parent, "rev-parse", "--show-toplevel")).resolve() != marker.parent):
-            raise SyncError("Не все ссылки восстановлены. Проверьте worktree и резерв.")
-        say(f"  ✓ {marker.parent.name} — исправлен путь. Изменённых файлов — {len(status_files(marker.parent))}.", "ok")
+    admin = item.admin
+    if (admin.parent != path / ".git/worktrees" or item not in worktree_links(path)
+            or item.state not in {"repair", "ok", "missing"}
+            or any(not absent(admin / n) for n in ("locked", "index.lock", "HEAD.lock", "gitdir.lock",
+                   "MERGE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply",
+                   "sequencer", "BISECT_START", "modules"))):
+        raise SyncError("Регистрация изменилась, заблокирована или занята операцией Git.")
+    if (not item.branch or item.branch == row.current or not item.branch.isprintable()
+            or worktrees(path).get("refs/heads/" + item.branch) != str(item.marker.parent)
+            or sum(other.branch == item.branch for other in worktree_links(path)) != 1
+            or not (item.admin / "index").is_file() or (item.admin / "index").is_symlink()):
+        raise SyncError("Не подтверждена отдельная зарегистрированная ветка.")
+    return path
+
+
+def replace_link(file: Path, old: bytes, new: bytes) -> None:
+    if old == new:
+        return
+    lock = file.with_name(file.name + ".lock")
+    with lock.open("xb") as stream:
+        try:
+            stream.write(new)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except BaseException:
+            stream.close()
+            lock.unlink(missing_ok=True)
+            raise
+    try:
+        if link_bytes(file) != old:
+            raise SyncError("Ссылка изменилась во время операции.")
+        shutil.copymode(file, lock)
+        os.replace(lock, file)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+def check_folder(folder: Path, path: Path, root: Path) -> None:
+    if (folder.resolve() != folder or in_archive(folder, root) or path.is_relative_to(folder)
+            or folder.is_relative_to(path / ".git") or folder.is_relative_to(Path.home() / "GitHubSync-Backups")
+            or not (folder.is_relative_to(Path.home()) or folder.is_relative_to(root))
+            or folder in {root, Path.home()} or folder.parent == Path.home() and folder.name.startswith(".")):
+        raise SyncError("Нельзя изменять эту рабочую папку.")
+
+
+def repair_link(row: Repo, root: Path, item: WorktreeLink, found: Path | None = None) -> None:
+    path = checked_worktree(row, item)
+    marker = found or item.target
+    if not marker or marker.name != ".git" or item.state not in {"repair", "missing"}:
+        raise SyncError("Нет проверенной новой ссылки.")
+    folder = marker.parent
+    check_folder(folder, path, root)
+    reverse = link_bytes(marker)
+    if found:
+        if item.state != "missing" or link_path(reverse, folder, b"gitdir: ") != item.admin:
+            raise SyncError("Не подтверждена связь с исходным проектом.")
+    elif reverse != item.reverse:
+        raise SyncError("Рабочая папка уже изменилась.")
+    if item.state == "repair" and item.marker == marker:
+        # При одностороннем переносе дополнительно связываем папку с индексом по содержимому.
+        probe = [f"--git-dir={item.admin}", f"--work-tree={folder}", "diff-files", "--quiet", "--"]
+        if command(probe, path, (0, 1)).returncode:
+            raise SyncError("Содержимое отличается от индекса. Требуется ручная сверка.")
+    dest = metadata_backup(row, root).parent
+    snapshot = project_snapshot(folder)
+    backup_for_conversion(folder, dest / "working-copy" / folder.name, snapshot)
+    checked_worktree(row, item)
+    if (snapshot != project_snapshot(folder) or reverse != link_bytes(marker)
+            or project_snapshot(item.admin) != project_snapshot(dest / "git-data/worktrees" / item.admin.name)):
+        raise SyncError("Рабочая папка изменилась во время резервирования.")
+    forward = os.fsencode(marker) + b"\n"
+    backward = b"gitdir: " + os.fsencode(item.admin) + b"\n"
+    link = item.admin / "gitdir"
+    # git worktree repair может исправить и другие регистрации. Меняем только выбранную пару.
+    replace_link(marker, reverse, backward)
+    try:
+        replace_link(link, item.forward, forward)
+        try:
+            if (inspect_worktree(path, item.admin).state != "ok" or current_branch(folder) != item.branch
+                    or Path(git(folder, "rev-parse", "--absolute-git-dir")) != item.admin
+                    or Path(git(folder, "rev-parse", "--show-toplevel")) != folder):
+                raise SyncError("Не удалось подтвердить исправленный путь.")
+            after = project_snapshot(folder)
+            for files in (after, snapshot):
+                files.pop(Path(".git"), None)
+            if after != snapshot:
+                raise SyncError("Содержимое рабочих файлов изменилось во время проверки.")
+        except BaseException:
+            replace_link(link, forward, item.forward)
+            raise
+    except BaseException:
+        replace_link(marker, backward, reverse)
+        raise
+    say(f"  ✓ {row.identity} / {item.branch} — связь исправлена. Правок — {len(status_files(folder))}.", "ok")
+
+
+def completed_worktree(row: Repo, item: WorktreeLink) -> tuple[str, str]:
+    path = checked_worktree(row, item)
+    if item.state not in {"missing", "ok"}:
+        raise SyncError("Сначала восстановите связи рабочей папки.")
+    branch = item.branch
+    oid = refs(path, "refs/heads").get(branch)
+    primary, remote = verified_default(row)
+    local = refs(path, "refs/heads").get(primary)
+    if (not oid or not local or primary == branch or row.current == branch or not branch.isprintable()
+            or not _merged_into(path, oid, local) or not _merged_into(path, oid, remote)):
+        raise SyncError("Ветка основная, текущая или ещё не слита с основной на обеих сторонах.")
+    if absent(item.admin / "index") or command(
+            [f"--git-dir={item.admin}", "diff-index", "--cached", "--quiet", oid, "--"], path, (0, 1)).returncode:
+        raise SyncError("Индекс рабочей папки отсутствует или содержит изменения.")
+    if item.state == "missing":
+        parent = item.folder.parent
+        if (not parent.is_dir() or parent.resolve() != parent or not os.access(parent, os.R_OK | os.X_OK)
+                or not item.folder.is_relative_to(Path.home()) or not absent(item.folder)
+                or item.folder.is_relative_to(Path.home() / "GitHubSync-Backups")):
+            raise SyncError("Проверьте доступ к исходной папке и подключение диска.")
+    else:
+        if (blockers(item.folder) or current_branch(item.folder) != branch
+                or git(item.folder, "status", "--porcelain", "--untracked-files=all", "--ignored")):
+            raise SyncError("Есть изменения, игнорируемые файлы или ограничение Git. Папка остаётся на месте.")
+    return oid, remote
+
+
+def archive_worktree(row: Repo, root: Path, item: WorktreeLink, expected: tuple[str, str]) -> None:
+    path = Path(row.path)
+    if completed_worktree(row, item) != expected:
+        raise SyncError("После выбора изменилась ветка.")
+    dest = metadata_backup(row, root).parent
+    if item.state == "ok":
+        check_folder(item.folder, path, root)
+        snapshot = project_snapshot(item.folder)
+        backup_for_conversion(item.folder, dest / "working-copy" / item.folder.name, snapshot)
+        if snapshot != project_snapshot(item.folder):
+            raise SyncError("Рабочая папка изменилась во время копирования.")
+    if (project_snapshot(item.admin) != project_snapshot(dest / "git-data/worktrees" / item.admin.name)
+            or completed_worktree(row, item) != expected):
+        raise SyncError("Регистрация или ветка изменились во время копирования.")
+    oid, _ = expected
+    backup = f"{RESERVE}/heads/{uuid.uuid4().hex}/{item.branch}"
+    git(path, "check-ref-format", backup)
+    command(["update-ref", "--no-deref", "--stdin"], path,
+            input_text=f"verify refs/heads/{item.branch} {oid}\ncreate {backup} {oid}\n")
+    if git(path, "rev-parse", "--verify", backup) != oid:
+        raise SyncError("Не удалось подтвердить резервную ссылку.")
+    checked_worktree(row, item)
+    if (refs(path, "refs/heads").get(item.branch) != oid
+            or project_snapshot(item.admin) != project_snapshot(dest / "git-data/worktrees" / item.admin.name)):
+        raise SyncError("Перед переносом изменилась ветка или регистрация.")
+    if item.state == "missing":
+        if item.marker.is_relative_to(Path.home() / "GitHubSync-Backups"):
+            raise SyncError("Ссылка указывает на резерв.")
+        matches, skipped = find_markers(item, root)
+        if matches or skipped:
+            raise SyncError("Повторный поиск не подтвердил отсутствие рабочей папки. Регистрация сохранена.")
+        checked_worktree(row, item)
+        # Не вызываем prune, который затронул бы все недоступные папки.
+        stored = dest / "registration"
+        if not absent(stored) or not absent(item.folder):
+            raise SyncError("Рабочая папка появилась снова или место резерва занято.")
+        item.admin.rename(stored)
+        try:
+            if ("refs/heads/" + item.branch in worktrees(path) or not absent(item.folder)
+                    or refs(path, "refs/heads").get(item.branch) != oid
+                    or project_snapshot(stored) != project_snapshot(dest / "git-data/worktrees" / item.admin.name)):
+                raise SyncError("Изменились данные рабочей папки. Проверьте резерв.")
+        except BaseException:
+            if absent(item.admin):
+                stored.rename(item.admin)
+            raise
+        say(f"  ✓ В резерв перенесена только регистрация — {stored}. Ветка сохранена.", "ok")
+    else:
+        archived = dest / "archived-worktree"
+        if not absent(archived) or project_snapshot(item.folder) != snapshot:
+            raise SyncError("Файлы изменились перед переносом или место архива уже занято.")
+        git(path, "worktree", "move", "--", str(item.folder), str(archived))
+        if current_branch(archived) != item.branch or git(archived, "rev-parse", "HEAD") != oid:
+            raise SyncError("Проверьте перемещённую папку и резерв.")
+        say(f"  ✓ Ветка сохранена. Рабочая папка перемещена в {archived}.", "ok")
 
 
 def verified_default(row: Repo) -> tuple[str, str]:
@@ -4580,6 +4857,11 @@ class Session:
             r.remembered = sorted(d.kind + "/" + d.name for d in matches)
 
     def decision_report(self) -> None:
+        problems = [(row, item) for row, item in self.registered_worktrees() if item.issue]
+        if problems:
+            section("РАБОЧИЕ ПАПКИ С ОШИБКАМИ   /   пункт 3 → 7")
+            for row, item in problems:
+                say(f"  {row.identity} / {item.branch or item.admin.name} — {item.note}", "warning")
         if self.settings.decisions:
             section("СОХРАНЁННЫЕ РЕШЕНИЯ   /   отмена в пункте 12")
             for d in self.settings.decisions:
@@ -5492,8 +5774,8 @@ class Session:
         return [r for r in self.rows if self.can_receive_refs(r)
                 and (Path(r.path) / ".git").is_dir() and not in_archive(Path(r.path))]
 
-    def metadata_change(self, row: Repo, action: str, operation) -> None:
-        if not self.can_receive_refs(row) or load_settings() != self.settings:
+    def metadata_change(self, row: Repo, action: str, operation, *, linked: bool = False) -> None:
+        if not self.can_receive_refs(row, tracking=linked) or load_settings() != self.settings:
             raise SyncError("Репозиторий или настройки изменились.")
         try:
             operation()
@@ -5502,33 +5784,105 @@ class Session:
             row.errors.append("Повторите проверку после обслуживания.")
             self.rows[self.rows.index(row)] = self.inspect(Path(row.path))
 
+    def registered_worktrees(self) -> list[tuple[Repo, WorktreeLink]]:
+        return [(row, item) for row in self.rows if scoped_id(row.identity)
+                for item in worktree_links(Path(row.path))]
+
     def check_worktrees(self) -> None:
-        plans = []
-        for r in self.rows:
-            path = Path(r.path)
-            if not scoped_id(r.identity) or in_archive(path) or not (path / ".git/worktrees").is_dir():
-                continue
-            try:
-                moves = moved_worktrees(path)
-                if moves:
-                    for _, marker, _, _ in moves:
-                        say(f"  {r.identity} — восстановить путь к {marker.parent.relative_to(path)}", "warning")
-                    if self.can_receive_refs(r):
-                        plans.append(((r, moves), f"{r.identity}   •   путей для восстановления — {len(moves)}"))
-                    else:
-                        say(f"  {r.identity} — только проверка. Исправление путей недоступно.", "warning")
-                else:
-                    say(f"  ✓ {r.identity} — зарегистрированные пути доступны.", "ok")
-            except (SyncError, OSError) as exc:
-                say(f"  • {r.identity} — {exc}", "warning")
-        if not plans:
-            say("  Нет путей, которые можно автоматически восстановить.")
+        pairs = self.registered_worktrees()
+
+        def available(pair):
+            row, item = pair
+            return (item.state != "blocked" and self.can_receive_refs(row, tracking=True)
+                    and not (item.admin / "locked").exists()
+                    and item.branch and not any(Path(r.path) == item.folder for r in self.rows))
+
+        def label(row, item):
+            state = {"ok": "связь исправна", "archived": "в архиве"}.get(item.state, item.note)
+            if item.state != "blocked" and (item.admin / "locked").exists():
+                state += ", заблокирована"
+            return f"{row.identity} / {item.branch or item.admin.name}   •   {state}"
+
+        choices = [
+            ("repair", "Исправить устаревшие пути"),
+            ("search", "Найти перемещённые папки"),
+            ("clean", "Очистить отсутствующие регистрации"),
+            ("archive", "Архивировать завершённые папки"),
+            ("show", "Показать все рабочие папки"),
+        ]
+        counts = Counter(item.state for _, item in pairs)
+        for pair in pairs:
+            if pair[1].issue:
+                say("  • " + label(*pair) + ("" if available(pair) else "   [только проверка]"), "warning")
+        action = menu("РАБОЧИЕ ПАПКИ GIT", choices,
+                      counters={k: (f"({counts[state]})", "warning" if counts[state] else "ok")
+                                for k, state in (("repair", "repair"), ("search", "missing"), ("clean", "missing"))},
+                      hints={"show": "git worktree list", "archive": "git worktree move"})
+        if not action:
             return
-        item = pick("ВОССТАНОВЛЕНИЕ ПУТЕЙ", plans)
-        if item:
-            row, moves = item
-            if confirm(f"Сохранить базу Git и исправить ссылки worktree в {row.identity} без удаления папок?"):
-                self.metadata_change(row, "repair-worktrees", lambda: repair_moved(row, self.root, moves))
+        if action == "show":
+            for r in self.rows:
+                if scoped_id(r.identity) and (Path(r.path) / ".git").is_dir():
+                    say(f"  {r.identity} / {r.current or 'HEAD'}   •   основная папка — {r.path}")
+            for row, item in pairs:
+                say("  " + label(row, item) + f" — {item.folder}", "warning" if item.issue else "muted")
+            return
+        state = {"search": "missing", "clean": "missing", "archive": "ok", "repair": "repair"}[action]
+        options = [(pair, label(*pair)) for pair in pairs if pair[1].state == state and available(pair)]
+        if not options:
+            say("  Нет подходящих рабочих папок для этого действия.", "muted")
+            return
+        selected = pick("Выберите рабочую папку", options)
+        if not selected:
+            return
+        row, item = selected
+        say(f"  {row.identity} / {item.branch}   •   {item.folder}", "title")
+        found = None
+        if action in {"search", "clean"}:
+            extra = None
+            if action == "search":
+                value = prompt("Папка для поиска, Enter — автоматический поиск").strip()
+                if value:
+                    extra = Path(value).expanduser()
+                    if not extra.is_absolute() or extra.resolve() != extra or not extra.is_dir() or in_archive(extra):
+                        raise SyncError("Укажите существующую папку без перенаправления пути.")
+            say("  Ищу совпадения ссылок .git. Архив и резервные копии пропускаются…", "muted")
+            if not extra:
+                say("  Проверяю доступные рабочие каталоги пользователя без системных папок и медиатек.", "muted")
+            matches, skipped = find_markers(item, self.root, extra)
+            for candidate in matches:
+                say(f"  Совпадение — {candidate.parent}", "local")
+            if skipped or len(matches) > 1:
+                raise SyncError(f"Поиск неполный или неоднозначный. Пропусков — {skipped}. Совпадений — {len(matches)}.")
+            if matches:
+                if action == "clean":
+                    say("  Найдена рабочая папка. Очистка остановлена. Используйте поиск в пункте 2.", "warning")
+                    return
+                found = matches[0]
+            elif action == "search":
+                say("  В проверенных папках нет совпадений. Для переноса регистрации в резерв выберите 3 → 7 → 3.")
+                return
+            else:
+                say("  Совпадений нет в проверенных папках. Проверьте, не отключён ли внешний диск.", "warning")
+        if action in {"repair", "search"}:
+            say(f"  Сохраню базу Git и всю папку — {(found or item.target).parent}.")
+            say("  Изменятся только служебные ссылки выбранной папки. Не редактируйте файлы до завершения.")
+            if confirm(f"Исправить связь {row.identity} / {item.branch} с резервом?"):
+                self.metadata_change(row, "repair-worktree", lambda: repair_link(row, self.root, item, found),
+                                     linked=True)
+        else:
+            expected = completed_worktree(row, item)
+            if action == "clean":
+                say("  Сохраню базу Git и версию ветки. Перенесу в резерв только выбранную регистрацию.")
+                say("  Файлы отсутствующей папки проверить и скопировать нельзя. Ветка останется на месте.", "warning")
+                question = "Перенести регистрацию в резерв"
+            else:
+                say("  Сохраню базу Git и копию всей папки, затем перемещу папку в локальный архив.")
+                say("  Исходный путь освободится. Ветка и её регистрация сохранятся.", "warning")
+                question = "Архивировать рабочую папку"
+            if confirm(f"{question} {row.identity} / {item.branch} ({expected[0][:10]})?"):
+                self.metadata_change(row, "worktree-" + action,
+                                     lambda: archive_worktree(row, self.root, item, expected), linked=True)
 
     def reserve_menu(self, kind: str, restore: bool) -> None:
         options = []
@@ -6121,6 +6475,7 @@ class Session:
             "clone": len(self.clone_candidates()) if self.authenticated else None,
             "origin": None,
             "full": None,
+            "worktrees": sum(item.issue for _, item in self.registered_worktrees()),
         }
         if self.authenticated and OWNER == "rvburov" and not self.git_only:
             for mode in ("origin", "full"):

@@ -1379,6 +1379,7 @@ class LocalTransportTests(unittest.TestCase):
         self.peer = self.home / "peer"
         self.peer.mkdir()
         self.remote = self.home / "server.git"
+        stack.enter_context(mock.patch.object(sync, "SETTINGS_PATH", self.home / "mine.json"))
         self.identity = "mine/sample"
         adapter = self.home / "local transport.py"
         # Replace only the transport. Reject other hosts, commands and repositories.
@@ -1477,6 +1478,123 @@ else:
         self.assertEqual(self.session.menu_counts([])["projects"], 0)
 
 
+    def test_decisions_restart_and_undo(self):
+        sync.git(self.path, "branch", "local/topic")
+        sync.git(self.path, "tag", "beta")
+        (self.path / self.filename).write_bytes(b"here\n")
+        self.steps("3", "5", "все", "да", "4", "4", "1", "да", "2", "2", "1", "да")
+        settings = sync.load_settings()
+        self.assertEqual(len(settings.decisions), 3)
+        self.session.settings = settings
+        self.steps()
+        for view in ("branches", "tags", "projects"):
+            self.assertFalse(self.session.project_rows(view))
+        self.assertEqual(len(self.session.matched), 3)
+        (self.path / self.filename).write_bytes(b"edit\n")
+        self.steps()
+        self.assertTrue(self.session.project_rows("projects"))
+        self.assertEqual(len(self.session.matched), 2)
+        self.steps("12", "2", "все", "да")
+        self.assertFalse(sync.load_settings().decisions)
+        for view in ("branches", "tags", "projects"):
+            self.assertTrue(self.session.project_rows(view))
+        self.assertEqual((self.path / self.filename).read_bytes(), b"edit\n")
+
+    def test_keep_version_and_local_refs_only_until_remote_changes(self):
+        base = sync.git(self.path, "rev-parse", "HEAD")
+        sync.git(self.path, "branch", "local")
+        sync.git(self.path, "tag", "beta")
+        sync.git(self.peer, "commit", "--allow-empty", "-m", "update")
+        sync.git(self.peer, "push", "origin", "main")
+        self.steps("1", "4", "1", "да", "3", "5", "1", "да", "4", "4", "1", "да")
+        self.assertFalse(self.session.incoming())
+        self.assertFalse(self.session.eligible())
+        self.assertEqual(len(self.session.matched), 3)
+        sync.git(self.peer, "commit", "--allow-empty", "-m", "new")
+        sync.git(self.peer, "tag", "beta")
+        sync.git(self.peer, "push", "origin", "main", "main:local", "--tags")
+        self.steps()
+        self.assertTrue(self.session.incoming())
+        self.assertTrue(self.session.project_rows("tags"))
+        self.assertFalse(self.session.matched)
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), base)
+        self.assertEqual(sync.git(self.path, "rev-parse", "beta"), base)
+
+    def test_decision_refuses_stale_settings_or_wrong_owner(self):
+        sync.git(self.path, "branch", "local")
+        row = self.session.inspect(self.path)
+        choice, = sync.decisions_for(row, {"branch"})
+        protected = sync.Settings(readonly={self.identity})
+        sync.save_settings(protected)
+        with self.assertRaises(sync.SyncError):
+            self.session.store_decisions([choice])
+        self.assertEqual(sync.load_settings(), protected)
+        self.assertFalse(sync.SETTINGS_PATH.with_suffix(".decisions.lock").exists())
+        bad = sync.replace(choice, repo="other/sample")
+        with self.assertRaises(sync.SyncError):
+            sync.save_settings(sync.Settings(decisions=[bad]))
+        self.assertEqual(sync.load_settings(), protected)
+
+    def test_archive_rechecks_entire_plan_after_selection(self):
+        for name in ("keep", "moved"):
+            sync.git(self.path, "branch", name)
+        row = self.session.inspect(self.path)
+        changes = {name: (oid, "", "") for name, oid in sync.archive_candidates(row).items()}
+        self.assertEqual(set(changes), {"keep", "moved"})
+        sync.git(self.path, "commit", "--allow-empty", "-m", "new tip")
+        sync.git(self.path, "branch", "-f", "moved", "HEAD")
+        before = sync.refs(self.path, "refs/heads")
+        with self.assertRaises(sync.SyncError):
+            sync.change_refs(row, self.session.root, "heads", changes)
+        self.assertEqual(sync.refs(self.path, "refs/heads"), before)
+        self.assertFalse(sync.reserves(self.path, "heads"))
+
+    def test_archive_free_merged_branches_and_restore(self):
+        for name in ("merged/a", "merged/b", "occupied"):
+            sync.git(self.path, "branch", name)
+        sync.git(self.path, "worktree", "add", str(self.home / "busy"), "occupied")
+        sync.git(self.path, "checkout", "-b", "unique")
+        sync.git(self.path, "commit", "--allow-empty", "-m", "private commit")
+        sync.git(self.path, "checkout", "main")
+        before = sync.refs(self.path, "refs/heads")
+        self.steps("3", "4", "все", "да")
+        self.assertEqual(set(sync.refs(self.path, "refs/heads")), {"main", "occupied", "unique"})
+        self.assertEqual(len(sync.reserves(self.path, "heads")), 2)
+        self.assertTrue(list(self.home.glob("GitHubSync-Backups/mine/*/git-data/HEAD")))
+        self.steps("3", "6", "все", "да")
+        self.assertEqual(sync.refs(self.path, "refs/heads"), before)
+        self.assertEqual(sync.current_branch(self.path), "main")
+
+    def test_swap_annotated_tag_and_restore_both_objects(self):
+        for where, message in ((self.path, "original"), (self.peer, "published")):
+            sync.git(where, "tag", "-am", message, "release/v1")
+        sync.git(self.peer, "push", "origin", "--tags")
+        local, remote = (sync.git(where, "rev-parse", "release/v1") for where in (self.path, self.peer))
+        self.assertNotEqual(local, remote)
+        self.steps("4", "3", "1", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "release/v1"), remote)
+        self.assertIn(local, sync.reserves(self.path, "tags").values())
+        self.steps("4", "5", "1", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "release/v1"), local)
+        self.assertEqual(set(sync.reserves(self.path, "tags").values()), {local, remote})
+        self.assertEqual(sync.git(self.remote, "rev-parse", "release/v1"), remote)
+
+    def test_repair_relocated_worktree_keeps_uncommitted_edit(self):
+        folder = Path(".agents/worktrees/topic")
+        (self.path / ".git/info").mkdir(exist_ok=True)
+        (self.path / ".git/info/exclude").write_text(".agents/\n")
+        sync.git(self.path, "worktree", "add", "-b", "topic", str(self.path / folder))
+        (self.path / folder / self.filename).write_bytes(b"uncommitted\n")
+        dest = self.path.parent / "relocated" / "sample"
+        dest.parent.mkdir()
+        self.path.rename(dest)
+        self.path = dest
+        self.assertEqual(len(sync.moved_worktrees(dest)), 1)
+        self.steps("3", "7", "1", "да")
+        self.assertEqual(sync.moved_worktrees(dest), [])
+        self.assertEqual(sync.current_branch(dest / folder), "topic")
+        self.assertEqual((dest / folder / self.filename).read_bytes(), b"uncommitted\n")
+
     def test_batch_only_creates_missing_refs_without_checkout(self):
         initial = sync.git(self.path, "rev-parse", "HEAD")
         (self.path / self.filename).write_bytes(b"local\n")
@@ -1519,9 +1637,9 @@ else:
         new = sync.git(self.peer, "rev-parse", "HEAD")
         (self.path / self.filename).write_bytes(b"local\n")
         with mock.patch.object(sync, "load_settings", return_value=self.session.settings):
-            self.steps("3", "2", "все", "0")
+            self.steps("3", "9", "все", "0")
             self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), before)
-            self.steps("3", "2", "все", "да")
+            self.steps("3", "9", "все", "да")
         self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), new)
         self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), before)
         self.assertEqual((self.path / self.filename).read_bytes(), b"local\n")
@@ -1781,12 +1899,12 @@ class SyncMenuTests(unittest.TestCase):
         with mock.patch.object(self.session, "refresh_working_files"), \
                 mock.patch.object(self.session, "tags") as tags, \
                 mock.patch.object(sync, "prepare_maintenance") as prepare, \
-                mock.patch.object(sync, "prompt", side_effect=["4", "1", "8", "", "9", "0", ""]) as prompt:
+                mock.patch.object(sync, "prompt", side_effect=["4", "2", "1", "8", "", "9", "0", ""]) as prompt:
             self.session.run(report_shown=True)
         tags.assert_called_once_with(tagged)
         prepare.assert_not_called()
-        self.assertEqual(prompt.call_args_list[3].args[1], [old.identity])
-        self.assertEqual(prompt.call_args_list[5].args[1], [partial.identity])
+        self.assertEqual(prompt.call_args_list[4].args[1], [old.identity])
+        self.assertEqual(prompt.call_args_list[6].args[1], [partial.identity])
 
     def test_other_owner_cannot_start_maintenance(self):
         with mock.patch.object(sync, "OWNER", "other"), \

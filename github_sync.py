@@ -190,6 +190,9 @@ SSH-псевдонимы проверяются через ssh -G без под�
      Через «Показать все проекты» можно перейти к совпадающим веткам.
      В начале списка можно выбрать недостающие ветки сразу для нескольких
      проектов. Укажите номера, диапазоны или «все» и проверьте план.
+     Если git status показывает старые данные, выберите «Обновить сведения
+     Git о текущих ветках». Обновляются только существующие указатели
+     refs/remotes для проверенных веток без перемотки назад.
      Получение ветки, отправка коммитов и слияние — отдельные операции.
      Удаление локальной ветки или ветки GitHub требует точной фразы и возможно
      лишь после проверки, что все её коммиты уже в основной ветке на той же
@@ -504,6 +507,8 @@ def short_command(argv: list[str], temporary_index: bool) -> tuple[str, str] | N
     if op == "update-ref":
         if "--stdin" in flags and "--no-deref" in flags:
             return "git update-ref --stdin", "создание отсутствующих веток или тегов одной операцией"
+        if any(a.startswith("refs/remotes/") for a in args):
+            return "git update-ref", "обновление местных сведений о ветке GitHub"
         if any(a.startswith("refs/tags/") for a in args):
             return "git update-ref", "создание локального тега"
         if any(a.startswith("refs/heads/") for a in args):
@@ -1641,6 +1646,47 @@ def missing_refs(row: Repo, kind: str) -> dict[str, str]:
     return {name: sha for name, sha in refs(path, row.fetch_prefix + "/tags").items() if name not in local}
 
 
+def tracking_change(row: Repo) -> tuple[str, str, str] | None:
+    """Стандартная отслеживаемая ветка, без произвольных refspec и перемотки назад."""
+    b = active_branch(row)
+    if (not b or not b.remote or not b.remote_name or not row.remote or not row.fetch_prefix
+            or not row.fetched or not scoped_id(row.identity) or row.identity != row.remote_identity
+            or row.errors or row.readonly or row.unlinked or b.state not in {"behind", "equal", "ahead"}):
+        return None
+    path = Path(row.path)
+    if path.resolve() != path or in_archive(path) or archived_git_dir(path) or (path / ".git").is_symlink():
+        return None
+    ref = f"refs/remotes/{row.remote}/{b.remote_name}"
+    if b.remote_name == "HEAD" or current_branch(path) != b.name:
+        return None
+    data = git(path, "for-each-ref",
+               "--format=%(refname)%00%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+               "refs/heads/" + b.name)
+    if data.split("\0") != ["refs/heads/" + b.name, b.local, ref, row.remote, "refs/heads/" + b.remote_name]:
+        return None
+    current = git(path, "for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)", ref).split("\0")
+    if len(current) != 3 or current[0] != ref or current[2] or current[1] == b.remote:
+        return None
+    if not _merged_into(path, current[1], b.remote):
+        raise SyncError("Старый указатель не является предком. Перезапись запрещена.")
+    return ref, current[1], b.remote
+
+
+def refresh_tracking(row: Repo, planned: tuple[str, str, str]) -> None:
+    ref, old, target = planned
+    path = Path(row.path)
+    b = active_branch(row)
+    if (not b or tracking_change(row) != planned or partial_clone(path)
+            or any(reason != SUBMODULES for reason in blockers(path))
+            or refs(path, row.fetch_prefix + "/heads").get(b.remote_name) != target
+            or remote_sha(row, b.remote_name) != target or tracking_change(row) != planned):
+        raise SyncError("Сведения изменились. Повторите проверку.")
+    check_destination(path, row.remote, row.identity)
+    git(path, "update-ref", "--no-deref", "-m", "github-sync: refresh upstream", ref, target, old)
+    if git(path, "rev-parse", "--verify", ref) != target:
+        raise SyncError("Указатель изменился во время обновления.")
+
+
 def create_missing_refs(row: Repo, kind: str, selected: dict[str, str]) -> None:
     """Только create в одной транзакции. Не меняет HEAD, индекс, файлы и существующие ссылки."""
     path = Path(row.path)
@@ -2568,7 +2614,7 @@ def edit_line(label: str, options: list[str], get_key) -> str:
     width = max(12, shutil.get_terminal_size().columns - 2)
     label = clean_text(label).replace("\n", " ").replace("\t", " ")
     if len(label) + 10 >= width:
-        print(label)
+        print(label.removesuffix(" › "))
         label = "› "
     line = ""
     cursor = 0
@@ -4942,13 +4988,41 @@ class Session:
             return [r for r in rows if r.tags]
         return rows
 
-    def can_receive_refs(self, row: Repo) -> bool:
+    def can_receive_refs(self, row: Repo, *, tracking: bool = False) -> bool:
         return bool(self.authenticated and row.identity and row.identity in (self.catalog or {})
                     and row.identity not in (self.settings.readonly | self.settings.excluded)
                     and row.remote_identity == row.identity and row.fetched and row.fetch_prefix
                     and not row.readonly and not row.errors and row.dirty is not None and row.current
                     and not any(reason != SUBMODULES for reason in row.blockers)
-                    and sum(r.identity == row.identity for r in self.rows) == 1)
+                    and (operation_copies(row, self.rows) if tracking else
+                         sum(r.identity == row.identity for r in self.rows)) == 1)
+
+    def refresh_upstreams(self, plans: list) -> None:
+        section("СВЕДЕНИЯ GIT О ТЕКУЩИХ ВЕТКАХ")
+        labels = []
+        for i, (row, (ref, old, new)) in enumerate(plans, 1):
+            label = f"{row.identity}   {ref.removeprefix('refs/remotes/')}   {old[:10]} → {new[:10]}"
+            labels.append(label)
+            say(f"  {i:>3}.  {label}")
+        say("  Меняются только данные для git status. Ваши ветки, теги и файлы сохраняются. Отправки нет.")
+        answer = prompt("Номера, диапазоны или «все». Enter — отмена", labels).strip()
+        numbers = (range(1, len(plans) + 1) if answer.casefold() in {"все", "всё", "all", "*"}
+                   else parse_project_numbers(answer, len(plans)))
+        if not numbers or not confirm(f"Обновить сведения Git о текущих ветках? Проектов — {len(numbers)}."):
+            return
+        for i in numbers:
+            row, plan = plans[i - 1]
+            record = {"action": "refresh-upstream", "repo": row.identity, "path": row.path}
+            try:
+                if not self.can_receive_refs(row, tracking=True) or self.settings != load_settings():
+                    raise SyncError("Изменились настройки проекта.")
+                refresh_tracking(row, plan)
+                record["result"] = "done"
+                say(f"  ✓ {row.identity} — сведения Git обновлены.", "ok")
+            except (SyncError, OSError) as exc:
+                record.update(result="error", error=clean_text(str(exc)))
+                say(f"  ! {row.identity} — {exc}", "error")
+            self.results.append(record)
 
     def receive_refs(self, candidates: list, kind: str) -> None:
         section("ПОЛУЧИТЬ ОТСУТСТВУЮЩИЕ " + ("ВЕТКИ" if kind == "heads" else "ТЕГИ"))
@@ -5032,7 +5106,21 @@ class Session:
             if candidates:
                 noun = "ветки" if kind == "heads" else "теги"
                 options.insert(0, ("receive", f"Получить недостающие {noun} с GitHub ({len(candidates)})"))
+        if view == "branches":
+            upstreams = []
+            with lesson_summary("Проверка сведений Git"):
+                for item in self.rows:
+                    try:
+                        if self.can_receive_refs(item, tracking=True) and (plan := tracking_change(item)):
+                            upstreams.append((item, plan))
+                    except (SyncError, OSError) as exc:
+                        say(f"  ! {item.identity} — {exc}", "warning")
+            if upstreams:
+                options.append(("tracking", f"Обновить сведения Git о текущих ветках ({len(upstreams)})"))
         row = pick(titles[view], options)
+        if row == "tracking":
+            self.refresh_upstreams(upstreams)
+            return
         if row == "receive":
             self.receive_refs(candidates, kind)
             return

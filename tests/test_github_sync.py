@@ -1510,6 +1510,43 @@ else:
                 sync.create_missing_refs(row, "heads", {"topic/a": selection["topic/a"]})
         self.assertEqual(set(sync.refs(self.path, "refs/heads")), {"main", "topic/b"})
 
+    def test_tracking_refresh_is_explicit_and_preserves_checkout(self):
+        sync.git(self.path, "branch", "--set-upstream-to=origin/main", "main")
+        before = sync.git(self.path, "rev-parse", "HEAD")
+        (self.peer / "version.txt").write_bytes(b"3\n")
+        sync.git(self.peer, "commit", "-am", "new")
+        sync.git(self.peer, "push", "origin", "main")
+        new = sync.git(self.peer, "rev-parse", "HEAD")
+        (self.path / self.filename).write_bytes(b"local\n")
+        with mock.patch.object(sync, "load_settings", return_value=self.session.settings):
+            self.steps("3", "2", "все", "0")
+            self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), before)
+            self.steps("3", "2", "все", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), new)
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), before)
+        self.assertEqual((self.path / self.filename).read_bytes(), b"local\n")
+        self.assertIsNone(sync.tracking_change(self.session.rows[0]))
+
+    def test_tracking_does_not_rewind_or_overwrite_moved_refs(self):
+        sync.git(self.path, "branch", "--set-upstream-to=origin/main", "main")
+        before = sync.git(self.path, "rev-parse", "HEAD")
+        (self.peer / "version.txt").write_bytes(b"3\n")
+        sync.git(self.peer, "commit", "-am", "new")
+        sync.git(self.peer, "push", "origin", "main")
+        row = self.session.inspect(self.path)
+        plan = sync.tracking_change(row)
+        self.assertIsNotNone(plan)
+        self.assertIsNone(sync.tracking_change(sync.replace(row, readonly=True)))
+        ref, old, new = plan
+        sync.git(self.path, "update-ref", ref, new, old)
+        with self.assertRaises(sync.SyncError):
+            sync.refresh_tracking(row, plan)
+        sync.active_branch(row).remote = before
+        with self.assertRaises(sync.SyncError):
+            sync.tracking_change(row)
+        self.assertEqual(sync.git(self.path, "rev-parse", ref), new)
+
+
     def test_release_selection_stops_before_latest_and_preserves_backup(self):
         for name in (self.filename, "version.txt"):
             (self.path / name).write_bytes(b"1\n")

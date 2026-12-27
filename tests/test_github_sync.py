@@ -1477,6 +1477,82 @@ else:
         self.assertEqual(self.session.menu_counts([])["projects"], 0)
 
 
+    def test_batch_only_creates_missing_refs_without_checkout(self):
+        initial = sync.git(self.path, "rev-parse", "HEAD")
+        (self.path / self.filename).write_bytes(b"local\n")
+        sync.git(self.peer, "push", "origin", "main:topic/a", "main:topic/b", "main:topic/c")
+        sync.git(self.peer, "tag", "-am", "release", "v1")
+        sync.git(self.peer, "tag", "-am", "second", "v2")
+        sync.git(self.peer, "push", "origin", "--tags")
+        sync.git(self.path, "tag", "v2")
+        with mock.patch.object(sync, "load_settings", return_value=self.session.settings):
+            self.steps("3", "1", "1-2", "да", "4", "1", "все", "да")
+        self.assertEqual(set(sync.refs(self.path, "refs/heads")), {"main", "topic/a", "topic/b"})
+        self.assertEqual(sync.git(self.path, "rev-parse", "refs/tags/v2"), initial)
+        self.assertEqual(sync.git(self.path, "rev-parse", "refs/tags/v1"),
+                         sync.git(self.peer, "rev-parse", "refs/tags/v1"))
+        self.assertEqual(sync.current_branch(self.path), "main")
+        self.assertEqual((self.path / self.filename).read_bytes(), b"local\n")
+        self.assertTrue(self.session.rows[0].tags)
+
+    def test_batch_rechecks_all_targets_and_refuses_readonly_or_collision(self):
+        sync.git(self.peer, "push", "origin", "main:topic/a", "main:topic/b")
+        row = self.session.inspect(self.path)
+        selection = sync.missing_refs(row, "heads")
+        self.assertEqual(len(selection), 2)
+        with self.assertRaises(sync.SyncError):
+            sync.create_missing_refs(sync.replace(row, readonly=True), "heads", selection)
+        sync.git(self.path, "branch", "topic/b")
+        with self.assertRaises(sync.SyncError):
+            sync.create_missing_refs(row, "heads", selection)
+        with mock.patch.object(sync, "fetch_ssh_refs", return_value=({}, {})):
+            with self.assertRaises(sync.SyncError):
+                sync.create_missing_refs(row, "heads", {"topic/a": selection["topic/a"]})
+        self.assertEqual(set(sync.refs(self.path, "refs/heads")), {"main", "topic/b"})
+
+    def test_release_selection_stops_before_latest_and_preserves_backup(self):
+        for name in (self.filename, "version.txt"):
+            (self.path / name).write_bytes(b"1\n")
+            (self.peer / name).write_bytes(b"3\n")
+        sync.git(self.peer, "commit", "-am", "release")
+        sync.git(self.peer, "tag", "-am", "published", "v3")
+        release = sync.git(self.peer, "rev-parse", "HEAD")
+        (self.peer / "version.txt").write_bytes(b"4\n")
+        sync.git(self.peer, "commit", "-am", "latest")
+        sync.git(self.peer, "push", "origin", "main", "refs/tags/v3")
+        self.steps("5", "1", "5", "1", "3", "3", "да")
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), release)
+        self.assertEqual(sync.current_branch(self.path), "main")
+        self.assertEqual(sync.active_branch(self.session.rows[0]).state, "behind")
+        self.assertFalse(sync.status_files(self.path))
+        copy, = (self.home / "GitHubSync-Backups" / "mine").glob("*/sample")
+        self.assertEqual((copy / "version.txt").read_bytes(), b"1\n")
+        self.assertEqual((self.path / "version.txt").read_bytes(), b"3\n")
+
+    def test_related_worktree_keeps_its_own_edits_and_main_combines_insertions(self):
+        second = self.path.parent / "second"
+        sync.git(self.path, "worktree", "add", "-b", "other", str(second))
+        for d in (self.path, second):
+            (d / self.filename).write_bytes(b"local\n2\n")
+        (self.peer / self.filename).write_bytes(b"remote\n2\n")
+        sync.git(self.peer, "commit", "-am", "add")
+        sync.git(self.peer, "push", "origin", "main")
+        previous = sync.git(second, "rev-parse", "HEAD")
+        self.session.rows = [self.session.inspect(d) for d in (self.path, second)]
+        row, other = self.session.rows
+        self.assertEqual(row.trial.combinable, [self.filename])
+        self.assertFalse(self.session.reasons(row, incoming=True))
+        self.assertTrue(self.session.reasons(row))
+        self.assertTrue(self.session.file_reasons(other))
+        with mock.patch.object(sync, "prompt", side_effect=["5", "1", "4", "да", "да", "0"]):
+            self.session.run(report_shown=True)
+        self.assertEqual((self.path / self.filename).read_bytes(), b"remote\nlocal\n2\n")
+        self.assertEqual((second / self.filename).read_bytes(), b"local\n2\n")
+        self.assertEqual(sync.git(second, "rev-parse", "HEAD"), previous)
+        self.assertFalse(self.session.file_reasons(self.session.rows[0]))
+        self.assertTrue(self.session.file_reasons(self.session.rows[1]))
+
+
 class TerminalColorTests(unittest.TestCase):
     def setUp(self):
         stack = contextlib.ExitStack()

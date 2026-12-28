@@ -648,7 +648,7 @@ class LearningModeTests(unittest.TestCase):
     def test_settings_menu_persists_across_accounts_no_git_or_rescan(self):
         self.assertEqual(sync.read_display_mode(), 3)
         self.assertFalse(self.profile.exists())
-        with mock.patch.object(sync, "prompt", side_effect=["12", "1", "4", "0"]), \
+        with mock.patch.object(sync, "prompt", side_effect=["13", "1", "4", "0"]), \
                 mock.patch.object(sync, "command", side_effect=AssertionError("unexpected Git command")), \
                 mock.patch.object(self.session, "scan", side_effect=AssertionError("unexpected scan")), \
                 mock.patch.object(self.session, "refresh_working_files", side_effect=AssertionError("unexpected refresh")):
@@ -799,12 +799,129 @@ class LearningModeTests(unittest.TestCase):
 
     def test_disabled_mode_has_no_hints_and_preserves_project_counts(self):
         sync.DISPLAY_MODE = 1
-        with mock.patch.object(sync, "prompt", return_value="12"):
+        with mock.patch.object(sync, "prompt", return_value="13"):
             self.assertEqual(self.session.main_menu([]), "settings")
         out = self.output.getvalue()
         self.assertNotIn("(git ", out)
         self.assertIn("(0)", out)
         self.assertIn("↑↓ выбрать пункт", out)
+
+
+class DeletionGuardTests(unittest.TestCase):
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        self.row = sync.Repo("project", identity="mine/sample", remote="origin", current="main")
+        self.meta = {"default_branch": "main", "id": 1}
+        self.branch = sync.Branch("topic", local="a" * 40, remote_name="topic", remote="a" * 40)
+        stack.enter_context(mock.patch.object(sync, "assert_ready"))
+        stack.enter_context(mock.patch.object(sync, "check_destination"))
+        self.verify = stack.enter_context(mock.patch.object(sync, "verify_repository", return_value=self.meta))
+        self.git = stack.enter_context(mock.patch.object(sync, "git", return_value=""))
+        self.prompt = stack.enter_context(mock.patch.object(sync, "prompt", return_value=""))
+        self.out = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def test_primary_branch_is_rejected_by_backend_on_both_sides(self):
+        for default in ("main", "master", "production"):
+            self.meta["default_branch"] = default
+            branch = sync.Branch(default, local="a" * 40, remote_name=default, remote="a" * 40)
+            for remote in (False, True):
+                with self.subTest(default=default, remote=remote), self.assertRaisesRegex(sync.SyncError, "Основную"):
+                    sync.delete_branch(self.row, branch, self.meta, remote)
+        self.prompt.assert_not_called()
+        self.assertFalse(any("update-ref" in call.args or "push" in call.args for call in self.git.call_args_list))
+
+    def test_unknown_or_changed_default_branch_blocks_deletion(self):
+        for original, fresh in (({}, {}), (self.meta, {"default_branch": "production"})):
+            self.verify.return_value = fresh
+            with self.subTest(original=original), self.assertRaises(sync.SyncError):
+                sync.delete_branch(self.row, self.branch, original, False)
+        self.prompt.assert_not_called()
+
+    def test_current_or_occupied_or_unmerged_branch_is_rejected(self):
+        with mock.patch.object(sync, "ensure_direct_ref"), \
+                mock.patch.object(sync, "current_branch", return_value="topic"), \
+                mock.patch.object(sync, "worktrees", return_value={}):
+            with self.assertRaisesRegex(sync.SyncError, "Текущая"):
+                sync.delete_branch(self.row, self.branch, self.meta, False)
+        with mock.patch.object(sync, "ensure_direct_ref"), \
+                mock.patch.object(sync, "current_branch", return_value="main"), \
+                mock.patch.object(sync, "worktrees", return_value={"refs/heads/topic": "another"}):
+            with self.assertRaisesRegex(sync.SyncError, "занятая"):
+                sync.delete_branch(self.row, self.branch, self.meta, False)
+        with mock.patch.object(sync, "ensure_direct_ref"), \
+                mock.patch.object(sync, "current_branch", return_value="main"), \
+                mock.patch.object(sync, "worktrees", return_value={}), \
+                mock.patch.object(sync, "_local_sha", side_effect=[self.branch.local, "b" * 40]), \
+                mock.patch.object(sync, "_merged_into", return_value=False):
+            with self.assertRaisesRegex(sync.SyncError, "Не доказано"):
+                sync.delete_branch(self.row, self.branch, self.meta, False)
+        self.prompt.assert_not_called()
+
+    def test_remote_tag_deletion_is_atomic_and_leased_only_for_selected_tag_refs(self):
+        selected = {"v1": "a" * 40, "v2": "b" * 40}
+        state = {name: (oid, oid) for name, oid in selected.items()}
+        self.prompt.return_value = "УДАЛИТЬ ТЕГИ НА GITHUB mine/sample"
+        with mock.patch.object(sync, "_delete_tags_state", return_value=state), \
+                mock.patch.object(sync, "command", return_value=subprocess.CompletedProcess([], 0, "", "")) as command, \
+                mock.patch.object(sync, "ssh_url", return_value="git@github.com:mine/sample.git"), \
+                mock.patch.object(sync, "fetch_ssh_refs", return_value=({}, {})):
+            self.assertTrue(sync.delete_tags(self.row, selected, self.meta, True))
+        args = self.git.call_args.args
+        self.assertIn("--atomic", args)
+        for name, oid in selected.items():
+            self.assertIn(f"--force-with-lease=refs/tags/{name}:{oid}", args)
+            self.assertIn(f":refs/tags/{name}", args)
+        self.assertFalse(any("refs/heads/" in arg for arg in args if isinstance(arg, str)))
+        self.assertNotIn("delete refs/tags/", command.call_args.kwargs["input_text"])
+
+    def test_cancelling_tag_deletion_writes_nothing(self):
+        with mock.patch.object(sync, "_delete_tags_state", return_value={"v1": ("a" * 40, "")}), \
+                mock.patch.object(sync, "command", side_effect=AssertionError("unexpected write")):
+            self.assertFalse(sync.delete_tags(self.row, {"v1": "a" * 40}, self.meta, False))
+        self.git.assert_not_called()
+
+
+class CommandInputTests(unittest.TestCase):
+    def setUp(self):
+        mode = mock.patch.object(sync, "DISPLAY_MODE", 1)
+        mode.start()
+        self.addCleanup(mode.stop)
+
+    def test_stdin_preserves_utf8_lf_crlf_and_nul_bytes(self):
+        payload = "первая\nвторая\r\nтретья\rконец\0\n"
+        child = "import sys; print(sys.stdin.buffer.read().hex(), end='')"
+        result = sync.command([sys.executable, "-c", child], input_text=payload)
+        self.assertEqual(result.stdout, payload.encode("utf-8").hex())
+        self.assertEqual(result.stderr, "")
+
+    def test_output_remains_normalized_utf8_text_with_or_without_input(self):
+        child = ("import sys; sys.stdin.buffer.read(); "
+                 "sys.stdout.buffer.write('ответ\\r\\n'.encode('utf-8') + b'\\xff\\r'); "
+                 "sys.stderr.buffer.write('ошибка\\r\\n'.encode('utf-8') + b'\\xff\\r')")
+        for payload in (None, "", "данные\n"):
+            with self.subTest(payload=payload):
+                result = sync.command([sys.executable, "-c", child], input_text=payload)
+                self.assertEqual(result.stdout, "ответ\n\ufffd\n")
+                self.assertEqual(result.stderr, "ошибка\n\ufffd\n")
+
+    def test_command_failure_with_input_keeps_readable_error(self):
+        child = ("import sys; sys.stdin.buffer.read(); "
+                 "sys.stderr.buffer.write('ошибка передачи\\r\\n'.encode('utf-8')); sys.exit(3)")
+        with self.assertRaisesRegex(sync.SyncError, "ошибка передачи"):
+            sync.command([sys.executable, "-c", child], input_text="данные\n")
+
+    @unittest.skipUnless(shutil.which("git"), "Git is required for local integration checks")
+    def test_update_ref_stdin_creates_three_local_tags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            repo = Path(folder).resolve()
+            sync.git(repo, "init", "--bare", "--quiet")
+            oid = sync.command(["hash-object", "-w", "--stdin"], repo,
+                               input_text="release\n").stdout.strip()
+            tags = ["v3.0.0", "v3.0.1", "v3.0.2"]
+            commands = "".join(f"create refs/tags/{tag} {oid}\n" for tag in tags)
+            sync.command(["update-ref", "--no-deref", "--stdin"], repo, input_text=commands)
+            self.assertEqual(sync.refs(repo, "refs/tags"), {tag: oid for tag in tags})
 
 
 class FileMenuTests(unittest.TestCase):
@@ -1430,6 +1547,111 @@ else:
             self.session.run(report_shown=True)
         self.assertFalse([r for r in self.session.results if r["result"] == "error"], self.out.getvalue()[-2000:])
 
+    def test_tag_deletion_local_preserves_dirty_files_and_annotated_backups(self):
+        for name in ("v1.3.0", "v1.3.1"):
+            sync.git(self.path, "tag", "-am", "incomplete release " + name, name)
+        selected = sync.refs(self.path, "refs/tags")
+        initial = sync.git(self.path, "rev-parse", "HEAD")
+        (self.path / self.filename).write_bytes(b"uncommitted\n")
+        row = self.session.inspect(self.path)
+        with mock.patch.object(sync, "prompt", return_value="УДАЛИТЬ ТЕГИ ЛОКАЛЬНО mine/sample"):
+            self.assertTrue(sync.delete_tags(row, selected, {}, False))
+        self.assertEqual(sync.refs(self.path, "refs/tags"), {})
+        self.assertEqual(sync.refs(self.remote, "refs/tags"), {})
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), initial)
+        self.assertEqual((self.path / self.filename).read_bytes(), b"uncommitted\n")
+        saved = sync.reserves(self.path, "tags")
+        self.assertEqual({key.partition('/')[2]: oid for key, oid in saved.items()}, selected)
+        for oid in saved.values():
+            self.assertEqual(sync.git(self.path, "cat-file", "-t", oid), "tag")
+        self.session.rows = [self.session.inspect(self.path)]
+        self.assertEqual(len(self.session.reserve_options("tags", True)), 2)
+
+    def test_tag_deletion_on_github_preserves_local_tags_and_main(self):
+        for name in ("v1.3.0", "v1.3.1"):
+            sync.git(self.path, "tag", "-am", "release " + name, name)
+        sync.git(self.path, "push", "origin", "refs/tags/v1.3.0", "refs/tags/v1.3.1")
+        selected = sync.refs(self.path, "refs/tags")
+        initial = sync.git(self.remote, "rev-parse", "refs/heads/main")
+        row = self.session.inspect(self.path)
+        with mock.patch.object(sync, "prompt", return_value="УДАЛИТЬ ТЕГИ НА GITHUB mine/sample"):
+            self.assertTrue(sync.delete_tags(row, selected, {}, True))
+        self.assertEqual(sync.refs(self.remote, "refs/tags"), {})
+        self.assertEqual(sync.refs(self.path, "refs/tags"), selected)
+        self.assertEqual(sync.git(self.remote, "rev-parse", "refs/heads/main"), initial)
+        self.assertEqual(set(sync.reserves(self.path, "tags").values()), set(selected.values()))
+
+    def test_tag_deletion_cancellation_and_concurrent_change_write_no_backups(self):
+        for name in ("victim", "replacement"):
+            sync.git(self.path, "tag", "-am", name, name)
+        tags = sync.refs(self.path, "refs/tags")
+        selected = {"victim": tags["victim"]}
+        row = self.session.inspect(self.path)
+        with mock.patch.object(sync, "prompt", return_value=""):
+            self.assertFalse(sync.delete_tags(row, selected, {}, False))
+        self.assertEqual(sync.refs(self.path, "refs/tags"), tags)
+
+        def changed(_):
+            sync.git(self.path, "update-ref", "refs/tags/victim", tags["replacement"], tags["victim"])
+            return "УДАЛИТЬ ТЕГИ ЛОКАЛЬНО mine/sample"
+
+        with mock.patch.object(sync, "prompt", side_effect=changed):
+            with self.assertRaisesRegex(sync.SyncError, "изменился"):
+                sync.delete_tags(row, selected, {}, False)
+        self.assertEqual(sync.refs(self.path, "refs/tags")["victim"], tags["replacement"])
+        self.assertEqual(sync.reserves(self.path, "tags"), {})
+
+    def test_branch_deletion_merged_local_and_remote_keeps_primary_and_restore_options(self):
+        sync.git(self.path, "branch", "topic")
+        sync.git(self.path, "push", "origin", "refs/heads/topic")
+        initial = sync.git(self.path, "rev-parse", "HEAD")
+        row = self.session.inspect(self.path)
+        branch = sync.Branch("topic", local=initial, remote_name="topic", remote=initial)
+        meta = {"default_branch": "main"}
+        with mock.patch.object(sync, "verify_repository", return_value=meta), \
+                mock.patch.object(sync, "prompt", return_value="УДАЛИТЬ ЛОКАЛЬНО mine/sample:topic"):
+            self.assertTrue(sync.delete_branch(row, branch, meta, False))
+        self.assertNotIn("topic", sync.refs(self.path, "refs/heads"))
+        self.assertIn("topic", sync.refs(self.remote, "refs/heads"))
+        with mock.patch.object(sync, "verify_repository", return_value=meta), \
+                mock.patch.object(sync, "prompt", return_value="УДАЛИТЬ mine/sample:topic"):
+            self.assertTrue(sync.delete_branch(row, branch, meta, True))
+        self.assertEqual(sync.refs(self.remote, "refs/heads"), {"main": initial})
+        self.assertEqual(sync.current_branch(self.path), "main")
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), initial)
+        self.assertTrue(sync.reserves(self.path, "heads"))
+
+    def test_branch_deletion_symbolic_ref_race_cannot_delete_primary(self):
+        sync.git(self.path, "branch", "topic")
+        initial = sync.git(self.path, "rev-parse", "HEAD")
+        row = self.session.inspect(self.path)
+        branch = sync.Branch("topic", local=initial)
+        calls = iter((False, True))
+
+        def state(*args):
+            if next(calls):
+                sync.git(self.path, "symbolic-ref", "refs/heads/topic", "refs/heads/main")
+            return "topic", initial, "main", initial
+
+        with mock.patch.object(sync, "_delete_state", side_effect=state), \
+                mock.patch.object(sync, "prompt", return_value="УДАЛИТЬ ЛОКАЛЬНО mine/sample:topic"), \
+                mock.patch.object(sync, "git", wraps=sync.git) as git:
+            try:
+                sync.delete_branch(row, branch, {"default_branch": "main"}, False)
+            except sync.SyncError:
+                pass
+            self.assertTrue(any(call.args[1:4] == ("update-ref", "--no-deref", "-d") for call in git.call_args_list))
+        self.assertEqual(sync.git(self.path, "rev-parse", "refs/heads/main"), initial)
+        self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), initial)
+
+    def test_worktree_main_menu_shows_folders_without_changing_files_or_branches(self):
+        before = sync.refs(self.path, "refs/heads")
+        self.steps("10", "5")
+        self.assertIn("основная папка", self.out.getvalue())
+        self.assertEqual(sync.refs(self.path, "refs/heads"), before)
+        self.assertEqual(sync.status_files(self.path), [])
+        self.assertEqual(self.session.results, [])
+
     def test_selected_commit_cancel_then_send_without_new_edits_and_receive(self):
         start = sync.git(self.remote, "rev-parse", "main")
         (self.path / self.filename).write_bytes(b"local\n")
@@ -1494,7 +1716,7 @@ else:
         self.steps()
         self.assertTrue(self.session.project_rows("projects"))
         self.assertEqual(len(self.session.matched), 2)
-        self.steps("12", "2", "все", "да")
+        self.steps("13", "2", "все", "да")
         self.assertFalse(sync.load_settings().decisions)
         for view in ("branches", "tags", "projects"):
             self.assertTrue(self.session.project_rows(view))
@@ -1657,7 +1879,7 @@ else:
         self.path = dest
         self.steps()
         self.assertEqual(self.session.menu_counts([])["worktrees"], 2)
-        self.steps("3", "7", "1", "2", "да")
+        self.steps("10", "1", "2", "да")
         self.assertEqual(sync.current_branch(folder), "topic")
         self.assertEqual((folder / "new").read_bytes(), b"local")
         self.assertEqual(self.session.menu_counts([])["worktrees"], 1)
@@ -1668,10 +1890,10 @@ else:
         new = self.home / "moved"
         folder.rename(new)
         (new / self.filename).write_bytes(b"local")
-        self.steps("3", "7", "3", "1")
+        self.steps("10", "3", "1")
         self.assertEqual(self.session.menu_counts([])["worktrees"], 1)
         self.assertFalse(sync.reserves(self.path, "heads"))
-        self.steps("3", "7", "2", "1", "", "да")
+        self.steps("10", "2", "1", "", "да")
         self.assertEqual(self.session.menu_counts([])["worktrees"], 0)
         self.assertEqual(sync.current_branch(new), "topic")
         self.assertEqual((new / self.filename).read_bytes(), b"local")
@@ -1681,7 +1903,7 @@ else:
         for name in ("first", "other"):
             shutil.rmtree(self.add_linked(name))
         refs = sync.refs(self.path, "refs/heads")
-        self.steps("3", "7", "3", "1", "да")
+        self.steps("10", "3", "1", "да")
         self.assertEqual(sync.refs(self.path, "refs/heads"), refs)
         self.assertEqual(list(sync.reserves(self.path, "heads").values()), [refs["first"]])
         self.assertEqual([i.branch for i in sync.worktree_links(self.path)], ["other"])
@@ -1708,7 +1930,7 @@ else:
 
     def test_worktree_archive_clean_preserves_data_and_registration(self):
         folder = self.add_linked()
-        self.steps("3", "7", "4", "1", "да")
+        self.steps("10", "4", "1", "да")
         self.assertFalse(folder.exists())
         item, = sync.worktree_links(self.path)
         self.assertEqual(item.state, "archived")
@@ -1741,7 +1963,7 @@ else:
         self.path.rename(dest)
         self.path = dest
         self.assertEqual(sync.worktree_links(dest)[0].state, "repair")
-        self.steps("3", "7", "1", "1", "да")
+        self.steps("10", "1", "1", "да")
         self.assertEqual(sync.worktree_links(dest)[0].state, "ok")
         self.assertEqual(sync.current_branch(dest / folder), "topic")
         self.assertEqual((dest / folder / self.filename).read_bytes(), b"uncommitted\n")
@@ -1788,9 +2010,9 @@ else:
         new = sync.git(self.peer, "rev-parse", "HEAD")
         (self.path / self.filename).write_bytes(b"local\n")
         with mock.patch.object(sync, "load_settings", return_value=self.session.settings):
-            self.steps("3", "9", "все", "0")
+            self.steps("3", "8", "все", "0")
             self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), before)
-            self.steps("3", "9", "все", "да")
+            self.steps("3", "8", "все", "да")
         self.assertEqual(sync.git(self.path, "rev-parse", "@{u}"), new)
         self.assertEqual(sync.git(self.path, "rev-parse", "HEAD"), before)
         self.assertEqual((self.path / self.filename).read_bytes(), b"local\n")
@@ -2005,9 +2227,10 @@ class SyncMenuTests(unittest.TestCase):
         keys = iter(["UP", "\r"])
 
         def navigate(message, labels):
-            self.assertEqual(len(labels), 12)
+            self.assertEqual(len(labels), 13)
             self.assertEqual(labels[0], "Получить обновления с GitHub")
-            self.assertEqual(labels[11], "Настройки и исключения")
+            self.assertEqual(labels[9], "Рабочие папки Git")
+            self.assertEqual(labels[12], "Настройки и исключения")
             self.assertFalse(any("\033" in label for label in labels))
             return sync.edit_line(message, labels, lambda: next(keys))
 
@@ -2026,8 +2249,9 @@ class SyncMenuTests(unittest.TestCase):
 
     def test_stable_numbers_offline_no_color_and_enter_to_exit(self):
         with mock.patch.object(sync, "SSH_ACTIVE", None), mock.patch.object(sync, "NO_COLOR", True), \
-                mock.patch.object(sync, "prompt", side_effect=["7", "8", "9", "10", "11", "12", ""]), \
+                mock.patch.object(sync, "prompt", side_effect=["7", "8", "9", "10", "11", "12", "13", ""]), \
                 mock.patch.object(self.session, "refresh_working_files"), \
+                mock.patch.object(self.session, "check_worktrees") as worktrees, \
                 mock.patch.object(self.session, "maintenance") as maintenance, \
                 mock.patch.object(self.session, "clone_many") as clone, \
                 mock.patch.object(self.session, "show") as show, \
@@ -2038,6 +2262,7 @@ class SyncMenuTests(unittest.TestCase):
         self.assertEqual(show.call_count, 2)
         scan.assert_called_once()
         preferences.assert_called_once()
+        worktrees.assert_called_once()
         clone.assert_not_called()
         maintenance.assert_not_called()
         self.assertIn("(—)", self.output.getvalue())
@@ -2056,6 +2281,248 @@ class SyncMenuTests(unittest.TestCase):
         prepare.assert_not_called()
         self.assertEqual(prompt.call_args_list[4].args[1], [old.identity])
         self.assertEqual(prompt.call_args_list[6].args[1], [partial.identity])
+
+    def test_worktree_entry_is_selectable_under_maintenance_with_explicit_problem_count(self):
+        row = self.project("worktree-menu")
+        pairs = [(row, sync.WorktreeLink(Path(str(i)), Path(str(i)) / ".git", state))
+                 for i, state in enumerate(("missing", "repair", "ok"))]
+        with mock.patch.object(self.session, "registered_worktrees", return_value=pairs), \
+                mock.patch.object(sync, "NO_COLOR", True), \
+                mock.patch.object(sync, "prompt", return_value="10"):
+            self.assertEqual(self.session.main_menu([]), "worktrees")
+        out = self.output.getvalue()
+        self.assertIn("(проблемных папок: 2)", out)
+        self.assertLess(out.index("ОБСЛУЖИВАНИЕ"), out.index("10.  Рабочие папки Git"))
+        self.assertLess(out.index("10.  Рабочие папки Git"), out.index("ПРОВЕРКА И НАСТРОЙКИ"))
+        self.assertNotIn("Рабочие папки с ошибками", out)
+
+    def test_branch_submenu_no_longer_has_worktree_maintenance(self):
+        with mock.patch.object(self.session, "ref_menu_counters", return_value={}), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.ref_menu("branches")
+        keys = [key for key, _ in menu.call_args.args[1]]
+        self.assertNotIn("repair", keys)
+        self.assertEqual(keys[6:], ["all", "tracking", "delete"])
+
+    def test_tag_submenu_updates_missing_tags_separately_from_local_differences(self):
+        row = self.project("tags")
+        local = ["v1.3.0: только локально", "v1.3.1: только локально"]
+        row.tags = local + [f"v3.0.{i}: только GitHub" for i in range(3)]
+        decisions = {sync.Decision(row.identity, row.path, "tag", name, "fingerprint"): row
+                     for name in ("v1.3.0", "v1.3.1")}
+        with mock.patch.object(self.session, "receivable_refs", return_value=[(row, str(i), "sha") for i in range(3)]) as receive, \
+                mock.patch.object(self.session, "decision_choices", return_value=decisions) as keep, \
+                mock.patch.object(self.session, "reserve_options", side_effect=lambda kind, restore: [1, 2] if restore else []), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.ref_menu("tags")
+            counters = menu.call_args.kwargs["counters"]
+            self.assertEqual(counters["receive"][0], "(тегов: 3)")
+            self.assertEqual(counters["compare"][0], "(различий: 5)")
+            self.assertEqual(counters["keep"][0], "(тегов: 2)")
+            self.assertEqual(counters["restore"][0], "(версий: 2)")
+            self.assertEqual(counters["all"][0], "(проектов: 1)")
+            receive.return_value = []
+            row.tags = local
+            self.session.ref_menu("tags")
+            counters = menu.call_args.kwargs["counters"]
+            self.assertEqual(counters["receive"][0], "(тегов: 0)")
+            self.assertEqual(counters["compare"], ("(различий: 2)", "muted"))
+            self.assertEqual(counters["keep"][0], "(тегов: 2)")
+            keep.return_value = {}
+            self.session.ref_menu("tags")
+            self.assertEqual(menu.call_args.kwargs["counters"]["keep"][0], "(тегов: 0)")
+
+    def test_submenu_counters_do_not_claim_zero_when_ssh_or_checks_are_unavailable(self):
+        self.project("tags", tags=2)
+        for unavailable in ("ssh", "read-error"):
+            with self.subTest(unavailable=unavailable), contextlib.ExitStack() as stack:
+                if unavailable == "ssh":
+                    stack.enter_context(mock.patch.object(sync, "SSH_ACTIVE", None))
+                    failure = AssertionError("offline counters must not read protected candidates")
+                else:
+                    failure = sync.SyncError("cannot read refs")
+                for method in ("receivable_refs", "decision_choices", "reserve_options"):
+                    stack.enter_context(mock.patch.object(self.session, method, side_effect=failure))
+                counters = self.session.ref_menu_counters("tags")
+                for key in ("receive", "keep", "archive", "restore"):
+                    self.assertIn("—", counters[key][0])
+                    self.assertEqual(counters[key][1], "muted")
+                self.assertEqual(counters["compare"][0], "(различий: 2)")
+
+    def test_branch_counters_respect_hidden_branches_and_do_not_probe_github(self):
+        row = self.project("branches", "ahead")
+        row.branches += [sync.Branch("topic", local="a", state="local-only"),
+                         sync.Branch("hidden", remote="b", state="remote-only")]
+        row.ignored = ["hidden"]
+        with mock.patch.object(self.session, "receivable_refs", return_value=[]), \
+                mock.patch.object(self.session, "decision_choices", return_value={}), \
+                mock.patch.object(self.session, "reserve_options", return_value=[]), \
+                mock.patch.object(self.session, "metadata_rows", return_value=[row]), \
+                mock.patch.object(self.session, "registered_worktrees", return_value=[]), \
+                mock.patch.object(self.session, "can_receive_refs", return_value=True), \
+                mock.patch.object(sync, "verified_default", side_effect=AssertionError("network probe")), \
+                mock.patch.object(sync, "tracking_change", side_effect=AssertionError("upstream probe")):
+            counters = self.session.ref_menu_counters("branches")
+        self.assertEqual(counters["send"][0], "(веток: 2)")
+        self.assertEqual(counters["merge"][0], "(веток: 2)")
+        self.assertEqual(counters["all"][0], "(проектов: 1)")
+        self.assertEqual(counters["archive"], ("(веток: —)", "muted"))
+        self.assertEqual(counters["tracking"], ("(веток: —)", "muted"))
+
+    def test_worktree_counters_include_all_folders_and_skip_detached_archive_candidate(self):
+        row = self.project("worktrees")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            states = [("repair", "one"), ("missing", "two"), ("ok", "three"),
+                      ("ok", ""), ("archived", "old")]
+            pairs = [(row, sync.WorktreeLink(base / str(i), base / str(i) / ".git", state, branch))
+                     for i, (state, branch) in enumerate(states)]
+            with mock.patch.object(self.session, "registered_worktrees", return_value=pairs), \
+                    mock.patch.object(self.session, "can_receive_refs", return_value=True), \
+                    mock.patch.object(sync, "menu", return_value="") as menu:
+                self.session.check_worktrees()
+        counters = menu.call_args.kwargs["counters"]
+        self.assertEqual(counters["repair"][0], "(папок: 1)")
+        self.assertEqual(counters["search"][0], "(папок: 1)")
+        self.assertEqual(counters["clean"][0], "(папок: 1)")
+        self.assertEqual(counters["archive"][0], "(проверить папок: 1)")
+        self.assertEqual(counters["show"][0], "(папок: 5)")
+
+    def test_file_counters_separate_changed_files_restore_candidates_and_ready_commits(self):
+        row = self.project("files", "ahead")
+        row.dirty = [" M tracked", "?? new", "A  staged", " D removed"]
+        row.branches[0].ahead = 3
+        row.branches[0].remote_name = "main"
+        with mock.patch.object(self.session, "file_reasons", return_value=[]), \
+                mock.patch.object(self.session, "send_blocker", return_value=""), \
+                mock.patch.object(sync, "show_working_files"), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.local_changes(row)
+        counters = menu.call_args.kwargs["counters"]
+        self.assertEqual(counters["commit"][0], "(файлов: 4)")
+        self.assertEqual(counters["send"][0], "(файлов: 4)")
+        self.assertEqual(counters["undo"][0], "(файлов: 2)")
+        self.assertEqual(counters["push"][0], "(коммитов: 3)")
+
+    def test_update_clone_and_maintenance_plans_show_project_units(self):
+        row = self.project("update", "behind")
+        with mock.patch.object(self.session, "eligible", return_value=[(row, row.branches[0])]), \
+                mock.patch.object(self.session, "incoming", return_value=[(row, row.branches[0])]), \
+                mock.patch.object(self.session, "decision_choices", return_value={}), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.batch()
+        self.assertEqual(menu.call_args.kwargs["counters"]["all"][0], "(проектов: 1)")
+        plan = [("rvburov/a", {}, Path("a")), ("rvburov/b", {}, Path("b"))]
+        with mock.patch.object(self.session, "clone_candidates", return_value=plan), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.clone_many()
+        self.assertEqual(menu.call_args.kwargs["counters"]["all"][0], "(проектов: 2)")
+        self.project("old", partial=True, renamed=True)
+        self.project("another-old", renamed=True)
+        with mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.maintenance()
+        counters = menu.call_args.kwargs["counters"]
+        self.assertEqual(counters["origin"][0], "(проектов: 2)")
+        self.assertEqual(counters["full"][0], "(проектов: 1)")
+        self.assertEqual(counters["both"][0], "(проектов: 2)")
+
+    def test_submenu_counter_units_remain_visible_in_a_small_terminal(self):
+        choices = [("receive", "Получить недостающие теги"), ("compare", "Сравнить различающиеся теги")]
+        counters = {"receive": sync.menu_counter(0, "тегов"),
+                    "compare": sync.menu_counter(2, "различий", total=True)}
+        with mock.patch.object(sync.shutil, "get_terminal_size", return_value=os.terminal_size((48, 24))), \
+                mock.patch.object(sync, "DISPLAY_MODE", 3), \
+                mock.patch.object(sync, "NO_COLOR", True), \
+                mock.patch.object(sync, "prompt", return_value=""):
+            sync.menu("Теги", choices, counters=counters,
+                      hints={"receive": "git update-ref", "compare": "git show"})
+        out = self.output.getvalue()
+        for text in ("(тегов: 0)", "(различий: 2)", "git update-ref", "git show"):
+            self.assertIn(text, out)
+        self.assertNotIn("\033", out)
+
+    def test_tag_list_summarizes_matching_local_remote_and_different_versions(self):
+        row = self.project("tags")
+        row.fetch_prefix = "refs/test"
+        local = {"same": "a", "local-one": "b", "local-two": "c", "changed": "d"}
+        remote = {"same": "a", "remote": "e", "changed": "f"}
+        with mock.patch.object(sync, "refs", side_effect=[local, remote]), \
+                mock.patch.object(sync, "pick", return_value=None):
+            self.session.tags(row)
+        out = " ".join(self.output.getvalue().split())
+        for summary in ("Тегов: 5", "Совпадают: 1", "только локально: 2", "только GitHub: 1", "разные версии: 1"):
+            self.assertIn(summary, out)
+
+    def test_deletion_entries_are_appended_without_changing_existing_menu_numbers(self):
+        for view, kind, number in (("branches", "heads", 9), ("tags", "tags", 7)):
+            with self.subTest(view=view), \
+                    mock.patch.object(self.session, "ref_menu_counters", return_value={}), \
+                    mock.patch.object(self.session, "delete_refs_menu") as delete, \
+                    mock.patch.object(sync, "menu", return_value="delete") as menu:
+                self.session.ref_menu(view)
+                choices = menu.call_args.args[1]
+                self.assertEqual(choices[0][0], "receive")
+                self.assertEqual(choices[number - 1][0], "delete")
+                self.assertEqual(menu.call_args.kwargs["size"], number)
+                delete.assert_called_once_with(kind)
+
+    def test_branch_deletion_choices_exclude_primary_current_and_occupied_upstreams(self):
+        row = self.project("delete")
+        self.session.catalog[row.identity]["default_branch"] = "main"
+        row.branches = [sync.Branch(name, local="a" * 40, remote_name=remote, remote="b" * 40)
+                        for name, remote in (("main", "main"), ("topic", "topic"),
+                                             ("used", "upstream-used"), ("alias", "main"))]
+        row.branches.append(sync.Branch("hidden", remote_name="hidden", remote="c" * 40, state="remote-only"))
+        row.ignored = ["hidden"]
+        with mock.patch.object(self.session, "metadata_rows", return_value=[row]), \
+                mock.patch.object(self.session, "reasons", return_value=[]), \
+                mock.patch.object(sync, "worktrees", return_value={"refs/heads/main": "here", "refs/heads/used": "other"}):
+            choices = self.session.deletion_options("heads")
+        self.assertEqual({entry[0][1] for entry in choices[False]}, {"topic", "alias"})
+        self.assertEqual({entry[0][1] for entry in choices[True]}, {"topic", "hidden"})
+
+    def test_tag_deletion_choices_show_local_only_tags_first(self):
+        row = self.project("delete-tags")
+        row.fetch_prefix = "refs/test"
+        with mock.patch.object(self.session, "metadata_rows", return_value=[row]), \
+                mock.patch.object(sync, "refs", side_effect=[{"published": "a", "obsolete": "b"}, {"published": "a"}]):
+            choices = self.session.deletion_options("tags")
+        self.assertEqual([entry[0][1] for entry in choices[False]], ["obsolete", "published"])
+        self.assertIn("только локально", choices[False][0][1])
+        self.assertEqual([entry[0][1] for entry in choices[True]], ["published"])
+
+    def test_tag_deletion_menu_groups_selected_tags_and_passes_only_selected_side(self):
+        row = self.project("tags")
+        selected = [(row, "one", "a" * 40), (row, "two", "b" * 40)]
+        options = {False: [(value, value[1]) for value in selected], True: [(value, value[1]) for value in selected]}
+        for action, remote in (("local", False), ("remote", True)):
+            with self.subTest(action=action), \
+                    mock.patch.object(self.session, "deletion_options", return_value=options), \
+                    mock.patch.object(sync, "menu", return_value=action), \
+                    mock.patch.object(sync, "choose_many", return_value=selected), \
+                    mock.patch.object(self.session, "metadata_change") as change, \
+                    mock.patch.object(sync, "delete_tags", return_value=True) as delete:
+                self.session.delete_refs_menu("tags")
+                change.assert_called_once()
+                change.call_args.args[2]()
+                self.assertEqual(delete.call_args.args[1], {"one": "a" * 40, "two": "b" * 40})
+                self.assertIs(delete.call_args.args[3], remote)
+
+    def test_metadata_cancellation_is_skipped_and_primary_card_has_no_delete_actions(self):
+        row = self.project("main")
+        self.session.catalog[row.identity]["default_branch"] = "main"
+        row.branches[0].remote_name = "main"
+        with mock.patch.object(self.session, "can_receive_refs", return_value=True), \
+                mock.patch.object(sync, "load_settings", return_value=self.session.settings), \
+                mock.patch.object(self.session, "inspect", return_value=sync.replace(row, errors=[])):
+            self.session.metadata_change(row, "delete-tags-local", lambda: False)
+        self.assertEqual(self.session.results[-1]["result"], "skipped")
+        with mock.patch.object(self.session, "reasons", return_value=[]), \
+                mock.patch.object(sync, "menu", return_value="") as menu:
+            self.session.branch_menu(row, row.branches[0])
+        keys = {key for key, _ in menu.call_args.args[1]}
+        self.assertFalse(keys & {"local", "remote"})
+        self.assertIn("защищена от удаления", self.output.getvalue())
 
     def test_other_owner_cannot_start_maintenance(self):
         with mock.patch.object(sync, "OWNER", "other"), \

@@ -2267,6 +2267,47 @@ class InteractionTests(unittest.TestCase):
             self.assertNotIn("private-banner", str(exc))
 
 
+class SshExecutableTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+
+    def select(self, executables, *, platform="win32", os_name="nt"):
+        with mock.patch.object(sync, "os") as system, \
+                mock.patch.object(sync.sys, "platform", platform), \
+                mock.patch.object(sync.shutil, "which", side_effect=executables.get):
+            system.name = os_name
+            system.environ = {"SystemRoot": str(self.root)}
+            return sync.ssh_executable()
+
+    def test_windows_uses_native_openssh_before_git_on_path(self):
+        native = self.root / "System32" / "OpenSSH" / "ssh.exe"
+        native.parent.mkdir(parents=True)
+        native.touch()
+        self.assertEqual(self.select({"ssh": "git-ssh"}), str(native))
+
+    def test_windows_without_native_openssh_uses_path(self):
+        self.assertEqual(self.select({"ssh": "path-ssh"}), "path-ssh")
+
+    def test_windows_without_ssh_on_path_uses_bundled_git_client(self):
+        bundled = self.root / "Git" / "usr" / "bin" / "ssh.exe"
+        bundled.parent.mkdir(parents=True)
+        bundled.touch()
+        git = self.root / "Git" / "cmd" / "git.exe"
+        self.assertEqual(self.select({"git": str(git)}), str(bundled))
+
+    def test_windows_without_any_client_returns_none(self):
+        self.assertIsNone(self.select({}))
+
+    def test_linux_still_uses_path(self):
+        native = self.root / "System32" / "OpenSSH" / "ssh.exe"
+        native.parent.mkdir(parents=True)
+        native.touch()
+        self.assertEqual(self.select({"ssh": "linux-ssh"}, platform="linux", os_name="posix"),
+                         "linux-ssh")
+
+
 class SshAliasTests(unittest.TestCase):
     def command_result(self, output):
         return subprocess.CompletedProcess(["ssh", "-G"], 0, output, "")

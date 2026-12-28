@@ -883,6 +883,11 @@ class SSHConnection:
 def ssh_executable() -> str | None:
     if sys.platform == "darwin" and Path("/usr/bin/ssh").is_file():
         return "/usr/bin/ssh"  # Системный клиент Apple умеет обращаться к Связке ключей.
+    if os.name == "nt":
+        # Системный OpenSSH использует ключи из службы ssh-agent Windows.
+        native = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "OpenSSH" / "ssh.exe"
+        if native.is_file():
+            return str(native)
     exe = shutil.which("ssh")
     if exe or os.name != "nt":
         return exe

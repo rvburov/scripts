@@ -882,6 +882,52 @@ class DeletionGuardTests(unittest.TestCase):
         self.git.assert_not_called()
 
 
+class BackupPathTests(unittest.TestCase):
+    def test_backup_with_long_nested_paths_is_copied_and_verified(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        base = Path(directory.name).resolve()
+
+        def cleanup():
+            self.assertEqual(base.resolve().parent, Path(tempfile.gettempdir()).resolve())
+            shutil.rmtree(sync.filesystem_path(base))
+
+        self.addCleanup(cleanup)
+        source = base / "source"
+        relative = Path("refs/codex/turn-diffs/checkpoints") / ("a" * 32) / ("b" * 32) / ("c" * 36)
+        target = source / relative
+        Path(sync.filesystem_path(target.parent)).mkdir(parents=True)
+        with open(sync.filesystem_path(target), "wb") as output:
+            output.write(b"preserved reference\n")
+        destination = base / ("verified-backup-" + "d" * 80) / "git-data"
+        self.assertGreater(len(str(destination / relative)), 260)
+        snapshot = sync.project_snapshot(source)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sync.backup_for_conversion(source, destination, snapshot)
+        self.assertEqual(sync.project_snapshot(destination), snapshot)
+        with open(sync.filesystem_path(destination / relative), "rb") as restored:
+            self.assertEqual(restored.read(), b"preserved reference\n")
+        self.assertFalse((destination.parent / ".incomplete").exists())
+
+
+class WorktreePathTests(unittest.TestCase):
+    def test_registered_worktree_accepts_git_path_separators(self):
+        with tempfile.TemporaryDirectory() as folder:
+            expected = Path(folder).resolve() / "working copy"
+            for value in (str(expected), expected.as_posix()):
+                with self.subTest(value=value):
+                    self.assertTrue(sync.worktree_registered_at({"refs/heads/topic": value}, "topic", expected))
+
+    def test_registered_worktree_rejects_other_missing_and_relative_locations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            expected = Path(folder).resolve() / "working copy"
+            for value in (str(expected.parent / "other"), "", "working copy"):
+                with self.subTest(value=value):
+                    self.assertFalse(sync.worktree_registered_at({"refs/heads/topic": value}, "topic", expected))
+            self.assertFalse(sync.worktree_registered_at({}, "topic", expected))
+            self.assertFalse(sync.worktree_registered_at({}, None, expected))
+
+
 class CommandInputTests(unittest.TestCase):
     def setUp(self):
         mode = mock.patch.object(sync, "DISPLAY_MODE", 1)
@@ -1830,7 +1876,7 @@ else:
         with self.assertRaises(sync.SyncError):
             sync.archive_worktree(row, self.session.root, item, expected)
         self.assertTrue(item.admin.exists())
-        self.assertEqual(sync.worktrees(self.path)["refs/heads/topic"], str(folder))
+        self.assertEqual(Path(sync.worktrees(self.path)["refs/heads/topic"]), folder)
         new.rename(folder)
         with self.assertRaises(sync.SyncError):
             sync.archive_worktree(row, self.session.root, item, expected)
@@ -1897,7 +1943,7 @@ else:
         self.assertEqual(self.session.menu_counts([])["worktrees"], 0)
         self.assertEqual(sync.current_branch(new), "topic")
         self.assertEqual((new / self.filename).read_bytes(), b"local")
-        self.assertEqual(sync.worktrees(self.path)["refs/heads/topic"], str(new))
+        self.assertEqual(Path(sync.worktrees(self.path)["refs/heads/topic"]), new)
 
     def test_worktree_clean_missing_only_preserves_refs_and_other_registrations(self):
         for name in ("first", "other"):
@@ -2291,7 +2337,9 @@ class SyncMenuTests(unittest.TestCase):
                 mock.patch.object(sync, "prompt", return_value="10"):
             self.assertEqual(self.session.main_menu([]), "worktrees")
         out = self.output.getvalue()
-        self.assertIn("(проблемных папок: 2)", out)
+        line = next(line for line in out.splitlines() if "10.  Рабочие папки Git" in line)
+        self.assertIn("(2)", line)
+        self.assertNotIn("проблемных папок:", out)
         self.assertLess(out.index("ОБСЛУЖИВАНИЕ"), out.index("10.  Рабочие папки Git"))
         self.assertLess(out.index("10.  Рабочие папки Git"), out.index("ПРОВЕРКА И НАСТРОЙКИ"))
         self.assertNotIn("Рабочие папки с ошибками", out)
@@ -2382,11 +2430,11 @@ class SyncMenuTests(unittest.TestCase):
                     mock.patch.object(sync, "menu", return_value="") as menu:
                 self.session.check_worktrees()
         counters = menu.call_args.kwargs["counters"]
-        self.assertEqual(counters["repair"][0], "(папок: 1)")
-        self.assertEqual(counters["search"][0], "(папок: 1)")
-        self.assertEqual(counters["clean"][0], "(папок: 1)")
-        self.assertEqual(counters["archive"][0], "(проверить папок: 1)")
-        self.assertEqual(counters["show"][0], "(папок: 5)")
+        self.assertEqual(counters["repair"][0], "(1)")
+        self.assertEqual(counters["search"][0], "(1)")
+        self.assertEqual(counters["clean"][0], "(1)")
+        self.assertEqual(counters["archive"][0], "(1)")
+        self.assertEqual(counters["show"][0], "(5)")
 
     def test_file_counters_separate_changed_files_restore_candidates_and_ready_commits(self):
         row = self.project("files", "ahead")

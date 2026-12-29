@@ -1395,6 +1395,12 @@ def worktrees(path: Path) -> dict[str, str]:
     return result
 
 
+def worktree_registered_at(registered: dict[str, str], branch: str | None, folder: Path) -> bool:
+    value = registered.get("refs/heads/" + branch) if branch else None
+    # Git for Windows печатает '/', а Path использует '\\'. Сравниваем сами пути.
+    return bool(value and Path(value).is_absolute() and Path(value).resolve() == folder.resolve())
+
+
 SUBMODULES = "В проекте есть вложенные репозитории Git (submodules). Их нужно проверять отдельно."
 PARTIAL = "Это частичная копия (partial clone). Git скачивает содержимое некоторых файлов по запросу."
 SHALLOW = "Скачана только часть истории коммитов (shallow clone)."
@@ -2418,7 +2424,7 @@ def operation_copies(row: Repo, rows: list[Repo]) -> int:
             if (not item.current or item.current in names or item.errors or not item.fetched
                     or item.remote_identity != row.identity or item.remote != row.remote
                     or item.readonly or folder != folder.resolve() or in_archive(folder)
-                    or registered.get("refs/heads/" + item.current) != str(folder)
+                    or not worktree_registered_at(registered, item.current, folder)
                     or Path(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != common
                     or current_branch(folder) != item.current):
                 return len(group)
@@ -2842,10 +2848,11 @@ MAIN_HINTS = {
 }
 
 
-def menu_counter(count: int | None, unit: str, *, total: bool = False) -> tuple[str, str]:
+def menu_counter(count: int | None, unit: str = "", *, total: bool = False) -> tuple[str, str]:
+    prefix = unit + ": " if unit else ""
     if count is None:
-        return f"({unit}: —)", "muted"
-    return f"({unit}: {count})", "muted" if total else "warning" if count else "ok"
+        return f"({prefix}—)", "muted"
+    return f"({prefix}{count})", "muted" if total else "warning" if count else "ok"
 
 
 def menu(title: str, choices: list[tuple[str, str]], back: str = "Назад", *, size: int = 9,
@@ -4018,6 +4025,19 @@ def conversion_config(row: Repo) -> tuple[bytes, list[str]]:
     return (dot / "config").read_bytes(), keys
 
 
+def filesystem_path(path: Path) -> str:
+    """Длинные пути Windows для файловых вызовов; проверки используют обычные Path."""
+    value = os.fspath(path)
+    if os.name != "nt":
+        return value
+    value = os.path.abspath(value)
+    if value.startswith("\\\\?\\"):
+        return value
+    if value.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + value[2:]
+    return "\\\\?\\" + value
+
+
 def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
     """Фиксируем содержимое, тип и права файлов. Символические ссылки не раскрываем."""
     resolved = path.resolve()
@@ -4027,7 +4047,7 @@ def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
     result = {}
 
     def visit(folder: Path) -> None:
-        with os.scandir(folder) as entries:
+        with os.scandir(filesystem_path(folder)) as entries:
             for entry in entries:
                 item = folder / entry.name
                 rel = item.relative_to(path)
@@ -4038,7 +4058,7 @@ def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
                 if stat.S_ISLNK(mode):
                     if rel.parts[0] == ".git":
                         raise SyncError(f"Ссылка внутри базы Git — {rel}. Нужна ручная проверка.")
-                    value = os.readlink(item)
+                    value = os.readlink(filesystem_path(item))
                 elif stat.S_ISDIR(mode):
                     if entry.name.casefold() == ARCHIVE and in_archive(item):
                         raise SyncError("Резервная копия захватила бы корневой архив. Выберите отдельный проект.")
@@ -4046,7 +4066,7 @@ def project_snapshot(path: Path, *, include_objects: bool = True) -> dict:
                     visit(item)
                 elif stat.S_ISREG(mode):
                     digest = hashlib.sha256()
-                    with item.open("rb") as src:
+                    with open(filesystem_path(item), "rb") as src:
                         for block in iter(lambda: src.read(1024 * 1024), b""):
                             digest.update(block)
                     value = digest.digest()
@@ -4067,7 +4087,7 @@ def backup_for_conversion(path: Path, destination: Path, snapshot: dict) -> None
     pending = destination.parent / ".incomplete"
     scope = "базу Git" if path.name == ".git" else "файлы и .git"
     say(f"  Сохраняю {scope} в {destination}…", "muted")
-    shutil.copytree(path, pending, symlinks=True)
+    shutil.copytree(filesystem_path(path), filesystem_path(pending), symlinks=True)
     if project_snapshot(pending) != snapshot:
         raise SyncError("Копия не совпадает с исходными файлами. Операция отменена.")
     pending.rename(destination)
@@ -4567,7 +4587,7 @@ def checked_worktree(row: Repo, item: WorktreeLink) -> Path:
                    "sequencer", "BISECT_START", "modules"))):
         raise SyncError("Регистрация изменилась, заблокирована или занята операцией Git.")
     if (not item.branch or item.branch == row.current or not item.branch.isprintable()
-            or worktrees(path).get("refs/heads/" + item.branch) != str(item.marker.parent)
+            or not worktree_registered_at(worktrees(path), item.branch, item.marker.parent)
             or sum(other.branch == item.branch for other in worktree_links(path)) != 1
             or not (item.admin / "index").is_file() or (item.admin / "index").is_symlink()):
         raise SyncError("Не подтверждена отдельная зарегистрированная ветка.")
@@ -4629,8 +4649,8 @@ def repair_link(row: Repo, root: Path, item: WorktreeLink, found: Path | None = 
     if (snapshot != project_snapshot(folder) or reverse != link_bytes(marker)
             or project_snapshot(item.admin) != project_snapshot(dest / "git-data/worktrees" / item.admin.name)):
         raise SyncError("Рабочая папка изменилась во время резервирования.")
-    forward = os.fsencode(marker) + b"\n"
-    backward = b"gitdir: " + os.fsencode(item.admin) + b"\n"
+    forward = os.fsencode(marker.as_posix()) + b"\n"
+    backward = b"gitdir: " + os.fsencode(item.admin.as_posix()) + b"\n"
     link = item.admin / "gitdir"
     # git worktree repair может исправить и другие регистрации. Меняем только выбранную пару.
     replace_link(marker, reverse, backward)
@@ -4639,7 +4659,8 @@ def repair_link(row: Repo, root: Path, item: WorktreeLink, found: Path | None = 
         try:
             if (inspect_worktree(path, item.admin).state != "ok" or current_branch(folder) != item.branch
                     or Path(git(folder, "rev-parse", "--absolute-git-dir")) != item.admin
-                    or Path(git(folder, "rev-parse", "--show-toplevel")) != folder):
+                    or Path(git(folder, "rev-parse", "--show-toplevel")) != folder
+                    or not worktree_registered_at(worktrees(path), item.branch, folder)):
                 raise SyncError("Не удалось подтвердить исправленный путь.")
             after = project_snapshot(folder)
             for files in (after, snapshot):
@@ -5939,13 +5960,13 @@ class Session:
             if pair[1].issue:
                 say("  • " + label(*pair) + ("" if available(pair) else "   [только проверка]"), "warning")
         action = menu("РАБОЧИЕ ПАПКИ GIT", choices,
-                      counters={**{k: menu_counter(counts[state], "папок")
+                      counters={**{k: menu_counter(counts[state])
                                    for k, state in (("repair", "repair"), ("search", "missing"), ("clean", "missing"))},
                                 "archive": menu_counter(sum(1 for row, item in pairs
                                     if item.state == "ok" and available((row, item)))
-                                    if self.authenticated else None, "проверить папок"),
+                                    if self.authenticated else None),
                                 "show": menu_counter(len(pairs) + sum(scoped_id(r.identity) and
-                                    (Path(r.path) / ".git").is_dir() for r in self.rows), "папок", total=True)},
+                                    (Path(r.path) / ".git").is_dir() for r in self.rows), total=True)},
                       hints={"show": "git worktree list", "archive": "git worktree move"})
         if not action:
             return
@@ -6789,14 +6810,13 @@ class Session:
         counters = {}
         actual_conflict = any(b is None or b.state in {"behind", "conflict"} for (_, b), _ in conflicts)
         for key, count in self.menu_counts(conflicts).items():
-            unit = "проблемных папок: " if key == "worktrees" else ""
             if count is None:
-                counters[key] = (f"({unit}—)", "muted")
+                counters[key] = ("(—)", "muted")
             elif count == 0:
-                counters[key] = (f"({unit}0)", "muted" if incomplete else "ok")
+                counters[key] = ("(0)", "muted" if incomplete else "ok")
             else:
-                counters[key] = (f"({unit}{count})", "error" if key == "conflicts" and actual_conflict else "warning")
-        say("  В скобках — проекты; у рабочих папок отдельно указано число проблемных.", "muted")
+                counters[key] = (f"({count})", "error" if key == "conflicts" and actual_conflict else "warning")
+        say("  В скобках — проекты; у рабочих папок — число проблемных копий.", "muted")
         return menu(f"СИНХРОНИЗАЦИЯ   /   {OWNER}", choices, "Выйти", size=len(choices),
                     headings=headings, counters=counters, hints=MAIN_HINTS)
 
